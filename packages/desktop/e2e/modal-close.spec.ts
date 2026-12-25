@@ -60,6 +60,22 @@ test("Settings close button closes the panel even though it overlaps the titleba
   });
 });
 
+// Keys typed with zero delay after the shortcut must reach the palette input,
+// not the editor behind it.
+test("typing immediately after Ctrl+Shift+P reaches the palette input", async () => {
+  await window.keyboard.press("Control+Shift+P");
+  await window.keyboard.type("settings");
+  await expect(window.locator(".command-palette input")).toHaveValue(
+    "settings",
+    { timeout: 1000 },
+  );
+  await expect(window.locator(".command-palette input")).toBeFocused();
+  await window.keyboard.press("Enter");
+  await expect(window.locator(".settings-overlay")).toBeVisible({
+    timeout: 3000,
+  });
+});
+
 test("Shortcuts sheet close button closes the sheet", async () => {
   await window.keyboard.press("Control+Shift+P");
   await window.waitForSelector(".command-palette", { timeout: 3000 });

@@ -23,8 +23,27 @@ export interface FileNode {
   mtimeMs?: number;
 }
 
+// A note's attachments live in `<note>-md-images/files/`. They can have a
+// markdown extension (an attached .md or .txt) but are not notes, so they are
+// never listed, read, searched or written through the tools.
+const ATTACHMENT_PATH_RE = /(^|[\\/])[^\\/]*-md-images[\\/]files([\\/]|$)/i;
+
+function isAttachmentsDir(parentName: string, name: string): boolean {
+  return name.toLowerCase() === "files" && /-md-images$/i.test(parentName);
+}
+
+function isAttachmentsFolder(absDir: string): boolean {
+  return isAttachmentsDir(
+    path.basename(path.dirname(absDir)),
+    path.basename(absDir),
+  );
+}
+
 function isMarkdown(name: string): boolean {
-  return MARKDOWN_EXTENSIONS.has(path.extname(name).toLowerCase());
+  return (
+    MARKDOWN_EXTENSIONS.has(path.extname(name).toLowerCase()) &&
+    !ATTACHMENT_PATH_RE.test(name)
+  );
 }
 
 function shouldSkip(name: string): boolean {
@@ -51,6 +70,7 @@ export async function readDirTree(
   root: string,
 ): Promise<FileNode[]> {
   const out: FileNode[] = [];
+  if (isAttachmentsFolder(absDir)) return out;
   let items: Dirent[];
   try {
     items = await fs.readdir(absDir, { withFileTypes: true });
@@ -65,6 +85,7 @@ export async function readDirTree(
     const abs = path.join(absDir, item.name);
 
     if (item.isDirectory()) {
+      if (isAttachmentsDir(path.basename(absDir), item.name)) continue;
       if (recursive) {
         const children = await readDirTree(abs, true, root);
         if (children.length > 0) {
@@ -107,6 +128,7 @@ export async function readDirTree(
 
 /** Yield absolute paths of every markdown file under `absDir`, recursively. */
 export async function* walkMarkdown(absDir: string): AsyncGenerator<string> {
+  if (isAttachmentsFolder(absDir)) return;
   let items: Dirent[];
   try {
     items = await fs.readdir(absDir, { withFileTypes: true });
@@ -117,6 +139,7 @@ export async function* walkMarkdown(absDir: string): AsyncGenerator<string> {
     if (shouldSkip(item.name)) continue;
     const abs = path.join(absDir, item.name);
     if (item.isDirectory()) {
+      if (isAttachmentsDir(path.basename(absDir), item.name)) continue;
       yield* walkMarkdown(abs);
     } else if (isMarkdown(item.name)) {
       yield abs;

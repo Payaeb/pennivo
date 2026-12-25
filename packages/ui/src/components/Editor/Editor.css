@@ -5,6 +5,12 @@
   position: relative;
 }
 
+/* Line showing where a dragged file or picture will land */
+.editor-drop-line {
+  background: var(--accent);
+  border-radius: 1px;
+}
+
 /* Link URL preview on hover */
 .link-url-preview {
   position: fixed;
@@ -1116,4 +1122,180 @@ li.bullet-zoom-root {
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 500;
+}
+
+/* ── Attached-file chip ──
+ * attachmentChipPlugin.ts decorates a link to an attached file: an inline
+ * decoration on the name plus two widgets (icon, then size and a "Show in
+ * folder" button) rendered inside the link's <a>. The <a> is the chip; the
+ * document stays a plain markdown link. */
+.ProseMirror a:has(> .attach-chip__icon) {
+  /* Plain inline, not inline-flex: a flex container turns the file name into
+   * its own line box, and then Home and End stop at the name's edges instead
+   * of the line's. The padding makes up for the line-height an inline box
+   * does not use, so the chip keeps its height. */
+  display: inline;
+  padding: calc(1px + 0.09em) 4px calc(1px + 0.09em) 6px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  font-family: var(--font-ui);
+  font-size: 0.86em;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: var(--text-primary);
+  text-decoration: none;
+  background: var(--bg-overlay);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  cursor: default;
+  opacity: 1;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.attach-chip__icon {
+  display: inline-block;
+  vertical-align: 0;
+  margin-right: 5px;
+  line-height: 0;
+  -webkit-user-select: none;
+  user-select: none;
+  color: var(--text-muted);
+  transition: color var(--transition-fast);
+}
+
+.attach-chip__icon svg {
+  display: block;
+  width: 13px;
+  height: 13px;
+}
+
+.attach-chip__name {
+  font-weight: 500;
+}
+
+/* A long name is cut with an ellipsis, which needs a box of its own. The
+ * plugin handles Home and End for a caret inside such a name. */
+.attach-chip__name--long {
+  display: inline-block;
+  vertical-align: baseline;
+  overflow: clip;
+  text-overflow: ellipsis;
+  max-width: 22ch;
+}
+
+.attach-chip__tail {
+  /* Inline, so the size text sits on the name's baseline. */
+  display: inline;
+  margin-left: 5px;
+  /* Not text the person can put a caret in: a click past the end of the line
+   * must land after the last real character, not inside the size text. */
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.attach-chip__meta {
+  color: var(--text-muted);
+  font-size: 0.9em;
+}
+
+.attach-chip__go {
+  display: inline-flex;
+  vertical-align: 0;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  height: 20px;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  opacity: 0;
+  overflow: hidden;
+  cursor: pointer;
+  transition:
+    width var(--transition-fast),
+    opacity var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.attach-chip__go svg {
+  width: 13px;
+  height: 13px;
+}
+
+.ProseMirror a:has(> .attach-chip__icon):hover,
+.ProseMirror a:has(> .attach-chip__icon--selected) {
+  border-color: var(--border-mid);
+  background: var(--accent-soft);
+}
+
+.ProseMirror a:has(> .attach-chip__icon):hover .attach-chip__icon,
+.attach-chip__icon--selected,
+.attach-chip__icon--active {
+  color: var(--accent);
+}
+
+.ProseMirror a:has(> .attach-chip__icon):hover .attach-chip__go,
+.ProseMirror a:has(> .attach-chip__icon--active) .attach-chip__go,
+.ProseMirror a:has(> .attach-chip__icon--selected) .attach-chip__go,
+.attach-chip__go:focus-visible {
+  width: 20px;
+  margin-left: 2px;
+  opacity: 1;
+}
+
+.attach-chip__go:hover {
+  background: var(--accent-hover);
+  color: var(--accent);
+}
+
+.ProseMirror a:has(> .attach-chip__icon--active) {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ProseMirror a:has(> .attach-chip__icon--selected) {
+  background: var(--selection-bg);
+  border-color: var(--accent);
+}
+
+/* Missing file: dashed amber outline, struck-through name, no folder button. */
+.ProseMirror a:has(> .attach-chip__icon--missing) {
+  background: transparent;
+  border: 1px dashed var(--warning);
+}
+
+.ProseMirror a:has(> .attach-chip__icon--missing):hover {
+  background: transparent;
+  border-color: var(--warning);
+}
+
+.attach-chip__icon--missing {
+  color: var(--warning);
+}
+
+.ProseMirror
+  a:has(> .attach-chip__icon--missing):hover
+  .ProseMirror
+  a:has(> .attach-chip__icon--missing):hover {
+  background: transparent;
+  border-color: var(--warning);
+}
+
+.attach-chip__icon--missing {
+  color: var(--warning);
+}
+
+.ProseMirror a:has(> .attach-chip__icon--missing) .attach-chip__name {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: var(--text-faint);
+}
+
+.ProseMirror a:has(> .attach-chip__icon--missing) .attach-chip__meta {
+  color: var(--warning);
 }

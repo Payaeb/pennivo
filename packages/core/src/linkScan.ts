@@ -12,6 +12,7 @@ import {
   joinPosix,
   isRelativeLink,
   splitFragment,
+  unescapeMdDest,
 } from "./linkSyntax";
 
 /** A markdown file scanned for inbound links. Paths are workspace-relative POSIX. */
@@ -47,7 +48,8 @@ function lineAt(content: string, offset: number): number {
  * can resolve to a file (external, absolute, protocol-relative, or a pure
  * anchor). The trailing `#fragment` is stripped before resolution.
  */
-function resolveTarget(url: string, referrerDir: string): string | null {
+function resolveTarget(rawUrl: string, referrerDir: string): string | null {
+  const url = unescapeMdDest(rawUrl);
   if (!isRelativeLink(url)) return null;
   const { path: pathPart } = splitFragment(url);
   if (pathPart === "") return null; // pure anchor, nothing to resolve

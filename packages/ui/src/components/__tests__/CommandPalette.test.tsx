@@ -89,6 +89,39 @@ describe("CommandPalette", () => {
     });
   });
 
+  describe("Focus", () => {
+    it("focuses the input in the same commit that opens the palette", () => {
+      // Keys typed right after the shortcut must reach the input, so focus
+      // cannot wait for a later animation frame.
+      const raf = vi
+        .spyOn(window, "requestAnimationFrame")
+        .mockImplementation(() => 0);
+      try {
+        const { rerender } = render(
+          <CommandPalette
+            visible={false}
+            commands={commands}
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+        rerender(
+          <CommandPalette
+            visible={true}
+            commands={commands}
+            onSelect={vi.fn()}
+            onClose={vi.fn()}
+          />,
+        );
+        expect(document.activeElement).toBe(
+          screen.getByPlaceholderText("Type a command…"),
+        );
+      } finally {
+        raf.mockRestore();
+      }
+    });
+  });
+
   describe("Interaction", () => {
     it("typing filters commands", () => {
       render(

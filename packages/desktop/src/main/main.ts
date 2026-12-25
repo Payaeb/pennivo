@@ -3,6 +3,7 @@ import {
   BrowserWindow,
   clipboard,
   ipcMain,
+  type IpcMainInvokeEvent,
   dialog,
   Menu,
   net,
@@ -29,6 +30,22 @@ import {
   extractLabeledItems,
   migrateUnchosenFontSize,
   FONT_SIZE_MIGRATION_KEY,
+  imagePathFromPennivoFileUrl,
+  isPermissionAllowed,
+  type PathRefusalAction,
+  ATTACHMENT_EXTENSIONS,
+  ATTACHMENTS_SUBFOLDER,
+  attachmentKindLabel,
+  isAllowedAttachmentName,
+  attachConfirmText,
+  copyAssetsPromptText,
+  rewriteSaveAsLinks,
+  withoutOtherNotesFolders,
+  ATTACH_TOOLBAR_MIGRATION_KEY,
+  migrateAttachFileToolbar,
+  type SaveAsAttachmentRewrite,
+  type AttachResult,
+  type AttachmentInspection,
   type LabeledItem,
   type RecoverySettings,
   type SearchOptions,
@@ -38,10 +55,25 @@ import {
   type WorkspacePrefs,
   type WorkspacesState,
 } from "@pennivo/core";
+import type { LocalLinkRevealResult } from "@pennivo/core";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import { deviceNameFromSettings, getDeviceRecord } from "./deviceIdentity";
+import { createPathGuard, isPathRefused, type GuardMode } from "./pathGuard";
+import {
+  checkAttachmentSource,
+  copyAttachmentIn,
+  copyAssetsForSaveAs,
+  imagesDirName as sidecarFolderName,
+  listNoteAttachmentFiles,
+  listNoteImageFiles,
+  resolveAttachmentTarget,
+  summarizeFolder,
+} from "./attachments";
+import { inspectAttachmentForOpen } from "./attachmentInspect";
+import { openAttachmentFlow } from "./attachmentOpenFlow";
+import { revealLocalLink } from "./localLinkReveal";
 import {
   applyLinkRewrite,
   enumerateMarkdownFiles,
@@ -253,7 +285,13 @@ app.on("second-instance", (_event, commandLine) => {
   if (mainWindow) {
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.focus();
-    if (filePath) mainWindow.webContents.send("file:open-from-os", filePath);
+    if (filePath) {
+      // The OS handed this path to main, so it is granted before the renderer
+      // hears about it (opening it must not show the drop prompt).
+      void pathGuard.grantFile(filePath).then(() => {
+        mainWindow?.webContents.send("file:open-from-os", filePath);
+      });
+    }
   } else if (filePath) {
     // Window not yet created — queue for the launch effect to pick up.
     pendingFilePath = filePath;
@@ -380,6 +418,12 @@ interface AppSettings {
    * default 17 has run (see `migrateUnchosenFontSize`). Never cleared.
    */
   fontSizeDefaultMigrated?: boolean;
+  /**
+   * True once the Attach file button was added to a saved custom toolbar
+   * layout (see `migrateAttachFileToolbar`). Never cleared, so a person who
+   * removes the button keeps it removed.
+   */
+  attachFileToolbarAdded?: boolean;
   editorFontFamily?: string;
   /** "narrow" | "default" | "wide" | "full"; validated in the renderer. */
   editorWidth?: string;
@@ -462,6 +506,54 @@ function migrateFontSizeOnStartup(): void {
     renameSync(tmp, target);
   } catch (err) {
     console.error("[Pennivo] font size migration failed:", err);
+  }
+}
+
+/**
+ * One-time startup migration: a saved custom toolbar layout written before the
+ * Attach file button existed gets it once (after Image, else at the end), and
+ * `attachFileToolbarAdded` is recorded so a later removal sticks. A missing
+ * settings file is created with just the marker (a fresh install already has
+ * the button in its default layout); an unreadable one is left alone. The
+ * marker is written first: if the layout write then fails the button is simply
+ * not added, instead of coming back after every removal.
+ */
+function migrateAttachToolbarOnStartup(): void {
+  try {
+    const settingsPath = getSettingsPath();
+    let parsedSettings: unknown = {};
+    try {
+      parsedSettings = JSON.parse(readFileSync(settingsPath, "utf-8"));
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") return;
+    }
+    if (
+      parsedSettings === null ||
+      typeof parsedSettings !== "object" ||
+      Array.isArray(parsedSettings)
+    ) {
+      return;
+    }
+    let savedLayout: unknown = null;
+    try {
+      savedLayout = JSON.parse(readFileSync(getToolbarConfigPath(), "utf-8"));
+    } catch {
+      savedLayout = null;
+    }
+    const result = migrateAttachFileToolbar(savedLayout, parsedSettings);
+    if (result.settingsChanged) {
+      const tmp = `${settingsPath}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify(result.settings, null, 2), "utf-8");
+      renameSync(tmp, settingsPath);
+    }
+    if (result.layoutChanged && result.layout) {
+      const target = getToolbarConfigPath();
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      writeFileSync(tmp, JSON.stringify(result.layout), "utf-8");
+      renameSync(tmp, target);
+    }
+  } catch (err) {
+    console.error("[Pennivo] toolbar migration failed:", err);
   }
 }
 
@@ -702,15 +794,10 @@ function isUnderRoot(rootAbs: string, absPath: string): boolean {
 }
 
 /**
- * Resolve the workspace root that contains `absPath`, for the Phase 11f link
- * rewrite. Considers every known workspace root plus the legacy sidebar
- * folder, and returns the most specific (longest) root that contains the
- * path. Returns null when no known root contains it, in which case the caller
- * skips the cross-document rewrite (the move/rename still proceeds).
+ * Every workspace root the app knows: the `workspaces` list in settings.json
+ * plus the legacy `sidebar-folder.json`. Read fresh each call.
  */
-async function resolveWorkspaceRootFor(
-  absPath: string,
-): Promise<string | null> {
+async function listWorkspaceRoots(): Promise<Set<string>> {
   const candidates = new Set<string>();
   try {
     const { workspaces } = await readWorkspacesState();
@@ -726,6 +813,52 @@ async function resolveWorkspaceRootFor(
   } catch {
     // No legacy folder.
   }
+  return candidates;
+}
+
+// The path guard (see pathGuard.ts). Its granted roots are the stored
+// workspace roots above. By owner decision those roots are still settable from
+// the renderer (`workspaces:add`, `sidebar:set-folder`, the archive folder in
+// `settings:set`) and so is `recent-files:add`; nothing below restricts them.
+const pathGuard = createPathGuard({
+  getRoots: async () => [...(await listWorkspaceRoots())],
+});
+
+/** Tell the renderer a path was refused so it can show the plain message. */
+function notifyPathRefused(action: PathRefusalAction): void {
+  const wc = mainWindow?.webContents;
+  if (wc && !wc.isDestroyed()) wc.send("path:refused", { action });
+}
+
+/**
+ * Check a renderer-supplied path, or throw. A refusal also tells the renderer
+ * (once) so the person always sees a message. `action` picks the wording:
+ * "save" for a failed save, "use" for everything else.
+ */
+async function allowPath(
+  p: unknown,
+  mode: GuardMode,
+  action: PathRefusalAction = "use",
+): Promise<string> {
+  try {
+    return await pathGuard.assertAllowed(p, { mode });
+  } catch (err) {
+    if (isPathRefused(err)) notifyPathRefused(action);
+    throw err;
+  }
+}
+
+/**
+ * Resolve the workspace root that contains `absPath`, for the Phase 11f link
+ * rewrite. Considers every known workspace root plus the legacy sidebar
+ * folder, and returns the most specific (longest) root that contains the
+ * path. Returns null when no known root contains it, in which case the caller
+ * skips the cross-document rewrite (the move/rename still proceeds).
+ */
+async function resolveWorkspaceRootFor(
+  absPath: string,
+): Promise<string | null> {
+  const candidates = await listWorkspaceRoots();
 
   let best: string | null = null;
   for (const root of candidates) {
@@ -887,6 +1020,14 @@ async function readDirectoryTree(
     const fullPath = path.join(dirPath, item.name).replace(/\\/g, "/");
 
     if (item.isDirectory()) {
+      // Attachments live in <note>-md-images/files/ and can be .md or .txt
+      // files; they are not notes, so the sidebar never lists them.
+      if (
+        item.name.toLowerCase() === "files" &&
+        path.basename(dirPath).toLowerCase().endsWith("-md-images")
+      ) {
+        continue;
+      }
       const children = await readDirectoryTree(
         path.join(dirPath, item.name),
         showEmptyFolders,
@@ -1207,6 +1348,9 @@ function createWindow() {
   }
 
   mainWindow = new BrowserWindow(windowOptions);
+
+  // Never open a second window from the renderer (window.open, target=_blank).
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
   if (savedState.maximized) {
     mainWindow.maximize();
@@ -1542,6 +1686,9 @@ function registerIpcHandlers() {
 
     try {
       const filePath = filePaths[0];
+      // The person picked this file in a native dialog: grant it (and its
+      // sidecar folder) so it can be read, saved and given images.
+      await pathGuard.grantFile(filePath);
       const stat = await fs.stat(filePath);
       const fileSize = stat.size;
       let content = await fs.readFile(filePath, "utf-8");
@@ -1572,20 +1719,50 @@ function registerIpcHandlers() {
   ipcMain.handle(
     "file:save",
     async (_e, args: { filePath: string; content: string }) => {
+      // A refused path throws, so the renderer's save-failure path runs (the
+      // note stays dirty) and the refusal message is shown.
+      const target = await allowPath(args?.filePath, "write", "save");
       // Record before the write so a watcher event racing ahead of the
       // snapshot still recognizes this as our own write (no reload flicker).
-      recordSelfWrite(args.filePath, args.content);
-      await fs.writeFile(args.filePath, args.content, "utf-8");
+      recordSelfWrite(target, args.content);
+      await fs.writeFile(target, args.content, "utf-8");
       // Fire-and-log snapshot capture — runs after IPC returns. Don't await.
-      scheduleSnapshotWrite(args.filePath, args.content, "user");
+      scheduleSnapshotWrite(target, args.content, "user");
       return true;
     },
   );
 
-  // Save As dialog + write
+  // Save As dialog + write. When the note being saved has images in its asset
+  // folder (`<note>-md-images/`) or files in its attachments folder
+  // (`<note>-md-images/files/`), ask once whether to copy them to the new note.
+  function sameFilePath(a: string, b: string): boolean {
+    const x = path.resolve(a);
+    const y = path.resolve(b);
+    return process.platform === "win32" || process.platform === "darwin"
+      ? x.toLowerCase() === y.toLowerCase()
+      : x === y;
+  }
+
+  /** The note being saved from must be somewhere the path guard allows. */
+  async function saveAsSourceReadable(notePath: string): Promise<boolean> {
+    try {
+      await pathGuard.assertAllowed(notePath, { mode: "read" });
+      return true;
+    } catch (err) {
+      if (isPathRefused(err)) return false;
+      throw err;
+    }
+  }
+
   ipcMain.handle(
     "file:save-as",
-    async (_e, args: { content: string; defaultPath?: string }) => {
+    async (
+      _e,
+      args: { content: string; defaultPath?: string; currentPath?: unknown },
+    ): Promise<{
+      filePath: string;
+      attachmentRewrite?: SaveAsAttachmentRewrite;
+    } | null> => {
       const { canceled, filePath } = await dialog.showSaveDialog(mainWindow!, {
         filters: [
           { name: "Markdown", extensions: ["md"] },
@@ -1596,18 +1773,97 @@ function registerIpcHandlers() {
 
       if (canceled || !filePath) return null;
 
-      recordSelfWrite(filePath, args.content);
-      await fs.writeFile(filePath, args.content, "utf-8");
+      let content = args.content;
+      let attachmentRewrite: SaveAsAttachmentRewrite | undefined;
+      const from = args.currentPath;
+      if (
+        typeof from === "string" &&
+        from.length > 0 &&
+        !sameFilePath(from, filePath) &&
+        (await saveAsSourceReadable(from))
+      ) {
+        // The same folder name (`my.note.md` and `my-note.md` in one folder)
+        // means the two notes already share their asset folder.
+        const sharesFolder =
+          path.dirname(path.resolve(from)).toLowerCase() ===
+            path.dirname(path.resolve(filePath)).toLowerCase() &&
+          sidecarFolderName(from).toLowerCase() ===
+            sidecarFolderName(filePath).toLowerCase();
+        const attachments = sharesFolder
+          ? { names: [] as string[], totalBytes: 0 }
+          : await listNoteAttachmentFiles(from);
+        const images = sharesFolder
+          ? { names: [] as string[], totalBytes: 0 }
+          : await listNoteImageFiles(from);
+        if (attachments.names.length + images.names.length > 0) {
+          const text = copyAssetsPromptText(
+            images.names.length,
+            images.totalBytes,
+            attachments.names.length,
+            attachments.totalBytes,
+          );
+          const { response } = await dialog.showMessageBox(mainWindow!, {
+            type: "question",
+            buttons: ["Copy files", "Do not copy", "Cancel"],
+            defaultId: 0,
+            cancelId: 2,
+            noLink: true,
+            title: "Save As",
+            message: text.message,
+            detail: text.detail,
+          });
+          // Cancel (or closing the box) ends the Save As: nothing is written.
+          if (response !== 0 && response !== 1) return null;
+          if (response === 0) {
+            // Chosen in a native dialog: its folder may be written to.
+            await pathGuard.grantFile(filePath);
+            const copied = await copyAssetsForSaveAs(from, filePath, {
+              images: images.names,
+              attachments: attachments.names,
+            });
+            if (!copied.ok) {
+              const what =
+                images.names.length === 0
+                  ? "the attached files"
+                  : attachments.names.length === 0
+                    ? "the images"
+                    : "the images and attached files";
+              await dialog.showMessageBox(mainWindow!, {
+                type: "error",
+                buttons: ["OK"],
+                defaultId: 0,
+                noLink: true,
+                title: "Save As",
+                message: `Could not copy ${what}.`,
+                detail:
+                  "The new note was not saved and nothing was changed. Try again, or choose Do not copy.",
+              });
+              return null;
+            }
+            attachmentRewrite = {
+              fromFolder: sidecarFolderName(from),
+              toFolder: sidecarFolderName(filePath),
+              renamed: copied.renamed,
+              images: copied.images,
+            };
+            content = rewriteSaveAsLinks(content, attachmentRewrite);
+          }
+        }
+      }
+
+      // Chosen in a native dialog: unrestricted, and granted from now on.
+      await pathGuard.grantFile(filePath);
+      recordSelfWrite(filePath, content);
+      await fs.writeFile(filePath, content, "utf-8");
       await addRecentFile(filePath);
-      scheduleSnapshotWrite(filePath, args.content, "user");
-      return filePath;
+      scheduleSnapshotWrite(filePath, content, "user");
+      return attachmentRewrite ? { filePath, attachmentRewrite } : { filePath };
     },
   );
 
   // Build the per-file images folder name: "mynotes-md-images" for "mynotes.md"
   function imagesDirName(filePath: string): string {
-    const base = path.basename(filePath); // e.g. "mynotes.md"
-    return base.replace(/\./g, "-") + "-images"; // "mynotes-md-images"
+    return sidecarFolderName(filePath); // "mynotes.md" -> "mynotes-md-images"
   }
 
   // Find every "*-md-images/" asset folder that should travel with this .md
@@ -1685,9 +1941,18 @@ function registerIpcHandlers() {
     let onDisk: string[];
     try {
       const entries = await fs.readdir(dir, { withFileTypes: true });
-      onDisk = entries
-        .filter((e) => e.isDirectory() && e.name.endsWith("-md-images"))
-        .map((e) => e.name);
+      // A `*-md-images` folder whose note is still next to it belongs to that
+      // note (a Save As copy into the same folder still links to it). It is
+      // never renamed, merged or claimed here; only a folder whose note is gone
+      // (renamed outside the app) can be healed.
+      onDisk = withoutOtherNotesFolders(
+        entries
+          .filter((e) => e.isDirectory() && e.name.endsWith("-md-images"))
+          .map((e) => e.name),
+        entries.filter((e) => !e.isDirectory()).map((e) => e.name),
+        path.basename(filePath),
+        desiredFolder,
+      );
     } catch {
       return { healed: false };
     }
@@ -1753,9 +2018,37 @@ function registerIpcHandlers() {
         const destItem = path.join(desiredFolderPath, item);
         try {
           await fs.access(destItem);
-          console.warn(
-            `[normalizeAssets] ${item} already in ${desiredFolder}; left ${folderName}/${item} in place`,
-          );
+          // Same name on both sides. A folder (such as the attachments
+          // "files" folder) is merged one level at a time so its contents
+          // are not stranded; anything that still collides stays put.
+          const [srcSt, destSt] = await Promise.all([
+            fs.lstat(srcItem),
+            fs.lstat(destItem),
+          ]);
+          if (srcSt.isDirectory() && destSt.isDirectory()) {
+            for (const child of await fs.readdir(srcItem)) {
+              try {
+                await fs.access(path.join(destItem, child));
+              } catch {
+                try {
+                  await fs.rename(
+                    path.join(srcItem, child),
+                    path.join(destItem, child),
+                  );
+                } catch (err) {
+                  console.error(
+                    `[normalizeAssets] move ${folderName}/${item}/${child} failed:`,
+                    err,
+                  );
+                }
+              }
+            }
+            await fs.rmdir(srcItem).catch(() => undefined);
+          } else {
+            console.warn(
+              `[normalizeAssets] ${item} already in ${desiredFolder}; left ${folderName}/${item} in place`,
+            );
+          }
         } catch {
           try {
             await fs.rename(srcItem, destItem);
@@ -1938,9 +2231,13 @@ function registerIpcHandlers() {
       _e,
       args: { filePath: string; buffer: number[]; mimeType: string },
     ) => {
-      const dir = path.dirname(args.filePath);
-      const imgFolder = imagesDirName(args.filePath);
+      const notePath = await allowPath(args?.filePath, "write");
+      const dir = path.dirname(notePath);
+      const imgFolder = imagesDirName(notePath);
       const imagesDir = path.join(dir, imgFolder);
+      // The sidecar folder is derived here; it must be inside a root or be the
+      // granted note's own sidecar.
+      await allowPath(imagesDir, "create");
       await fs.mkdir(imagesDir, { recursive: true });
 
       const ext = args.mimeType === "image/jpeg" ? "jpg" : "png";
@@ -1967,13 +2264,18 @@ function registerIpcHandlers() {
 
   // Pick an image via file dialog, copy it to per-file images subfolder, return paths
   ipcMain.handle("file:pick-image", async (_e, args: { filePath: string }) => {
+    // Check the note before the dialog opens, so a refused note shows the
+    // message instead of asking the person to pick a file for nothing.
+    const notePath = await allowPath(args?.filePath, "write");
+    const noteDir = path.dirname(notePath);
+    const noteImgFolder = imagesDirName(notePath);
+    await allowPath(path.join(noteDir, noteImgFolder), "create");
     const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow!, {
       filters: [
         {
           name: "Images",
           extensions: ["png", "jpg", "jpeg", "gif", "webp", "svg"],
         },
-        { name: "All Files", extensions: ["*"] },
       ],
       properties: ["openFile"],
     });
@@ -1982,8 +2284,8 @@ function registerIpcHandlers() {
 
     const srcPath = filePaths[0];
     const ext = path.extname(srcPath).toLowerCase() || ".png";
-    const dir = path.dirname(args.filePath);
-    const imgFolder = imagesDirName(args.filePath);
+    const dir = noteDir;
+    const imgFolder = noteImgFolder;
     const imagesDir = path.join(dir, imgFolder);
     await fs.mkdir(imagesDir, { recursive: true });
 
@@ -2007,6 +2309,347 @@ function registerIpcHandlers() {
     };
   });
 
+  // --- Attachments ---
+  // Copy a file into <note dir>/<note images folder>/files/ and link it.
+  // The renderer sends only the note path and (for drops) a source path to
+  // READ; the destination is always derived here. Nothing in this section
+  // opens a file except `attachment:open`, which hands a file of an allowed
+  // type to the system's default app (never one with macros).
+  // Results carry display data only, never a source absolute path.
+  function isTrustedAttachmentSender(e: IpcMainInvokeEvent): boolean {
+    const win = mainWindow;
+    if (!win || win.isDestroyed()) return false;
+    return e.senderFrame != null && e.senderFrame === win.webContents.mainFrame;
+  }
+
+  const ATTACH_REFUSED = {
+    ok: false,
+    reason: "untrusted-sender",
+  } as const satisfies AttachResult;
+
+  const ATTACH_LOCATION_REFUSED = {
+    ok: false,
+    reason: "location-refused",
+  } as const satisfies AttachResult;
+
+  /**
+   * The note and its `files` folder must be somewhere the path guard allows.
+   * A note path that is not a usable absolute path at all is left for
+   * `copyAttachmentIn`, which refuses it with its own reason.
+   */
+  async function attachNoteAllowed(notePath: unknown): Promise<boolean> {
+    try {
+      const note = await pathGuard.assertAllowed(notePath, { mode: "write" });
+      await pathGuard.assertAllowed(
+        path.join(
+          path.dirname(note),
+          sidecarFolderName(note),
+          ATTACHMENTS_SUBFOLDER,
+        ),
+        { mode: "create" },
+      );
+      return true;
+    } catch (err) {
+      if (isPathRefused(err)) return err.reason === "invalid-path";
+      throw err;
+    }
+  }
+
+  /** Inspect and reveal: the note must be somewhere the guard allows. */
+  async function attachNoteReadable(notePath: unknown): Promise<boolean> {
+    try {
+      await pathGuard.assertAllowed(notePath, { mode: "read" });
+      return true;
+    } catch (err) {
+      if (!isPathRefused(err)) throw err;
+      // A path that is not a usable absolute path is refused by
+      // `resolveAttachmentTarget` with its own reason.
+      if (err.reason === "invalid-path") return true;
+      notifyPathRefused("use");
+      return false;
+    }
+  }
+
+  ipcMain.handle(
+    "attachment:pick",
+    async (e, notePath: unknown): Promise<AttachResult> => {
+      if (!isTrustedAttachmentSender(e)) return ATTACH_REFUSED;
+      if (typeof notePath !== "string" || notePath.length === 0) {
+        return { ok: false, reason: "invalid-note-path" };
+      }
+      if (!(await attachNoteAllowed(notePath))) return ATTACH_LOCATION_REFUSED;
+      const { canceled, filePaths } = await dialog.showOpenDialog(mainWindow!, {
+        filters: [
+          {
+            name: "Attachments",
+            extensions: [...ATTACHMENT_EXTENSIONS].sort(),
+          },
+        ],
+        properties: ["openFile"],
+      });
+      if (canceled || filePaths.length === 0) {
+        return { ok: false, reason: "canceled" };
+      }
+      return copyAttachmentIn(notePath, filePaths[0]);
+    },
+  );
+
+  // A source path that came from the renderer (a file dropped on the window)
+  // is only copied after the person confirms it in a native dialog shown
+  // here. The answer is remembered per source file for the app session, in
+  // the main process only. Files that would be refused (type, size, name,
+  // missing) are refused first and never asked about.
+  const attachConfirmedSources = new Set<string>();
+  let attachPromptActive = false;
+
+  function attachSourceKey(p: string): string {
+    const r = path.resolve(p);
+    return process.platform === "win32" || process.platform === "darwin"
+      ? r.toLowerCase()
+      : r;
+  }
+
+  const MAX_ATTACH_BATCH = 50;
+
+  async function attachFromRendererPaths(
+    notePath: string,
+    sourcePaths: unknown[],
+  ): Promise<AttachResult[]> {
+    const results: (AttachResult | null)[] = sourcePaths.map(() => null);
+    const pending: number[] = [];
+    for (let i = 0; i < sourcePaths.length; i++) {
+      const check = await checkAttachmentSource(notePath, sourcePaths[i]);
+      if (check.ok) pending.push(i);
+      else results[i] = check.result;
+    }
+
+    const seen = new Set<string>();
+    const unconfirmed: number[] = [];
+    for (const i of pending) {
+      const key = attachSourceKey(sourcePaths[i] as string);
+      if (attachConfirmedSources.has(key) || seen.has(key)) continue;
+      seen.add(key);
+      unconfirmed.push(i);
+    }
+
+    let approved = true;
+    if (unconfirmed.length > 0) {
+      if (attachPromptActive) {
+        approved = false;
+      } else {
+        attachPromptActive = true;
+        try {
+          const text = attachConfirmText(
+            unconfirmed.map((i) => ({
+              name: path.basename(sourcePaths[i] as string),
+              folder: path.dirname(sourcePaths[i] as string),
+            })),
+          );
+          const { response } = await dialog.showMessageBox(mainWindow!, {
+            type: "question",
+            buttons: ["Attach", "Cancel"],
+            defaultId: 0,
+            cancelId: 1,
+            noLink: true,
+            title: "Attach file",
+            message: text.message,
+            detail: text.detail,
+          });
+          approved = response === 0;
+          if (approved) {
+            for (const i of unconfirmed) {
+              attachConfirmedSources.add(
+                attachSourceKey(sourcePaths[i] as string),
+              );
+            }
+          }
+        } finally {
+          attachPromptActive = false;
+        }
+      }
+    }
+
+    for (const i of pending) {
+      results[i] = approved
+        ? await copyAttachmentIn(notePath, sourcePaths[i])
+        : ({ ok: false, reason: "canceled" } as const);
+    }
+    return results.map(
+      (r) => r ?? ({ ok: false, reason: "canceled" } as const),
+    );
+  }
+
+  ipcMain.handle(
+    "attachment:attach-path",
+    async (
+      e,
+      notePath: unknown,
+      sourcePath: unknown,
+    ): Promise<AttachResult> => {
+      if (!isTrustedAttachmentSender(e)) return ATTACH_REFUSED;
+      if (!(await attachNoteAllowed(notePath))) return ATTACH_LOCATION_REFUSED;
+      if (typeof notePath !== "string") {
+        return { ok: false, reason: "invalid-note-path" };
+      }
+      return (await attachFromRendererPaths(notePath, [sourcePath]))[0];
+    },
+  );
+
+  // Several dropped files: one confirm for the whole drop.
+  ipcMain.handle(
+    "attachment:attach-paths",
+    async (
+      e,
+      notePath: unknown,
+      sourcePaths: unknown,
+    ): Promise<AttachResult[]> => {
+      if (!isTrustedAttachmentSender(e)) return [ATTACH_REFUSED];
+      if (
+        !Array.isArray(sourcePaths) ||
+        sourcePaths.length === 0 ||
+        sourcePaths.length > MAX_ATTACH_BATCH
+      ) {
+        return [{ ok: false, reason: "not-local" }];
+      }
+      if (!(await attachNoteAllowed(notePath))) {
+        return [ATTACH_LOCATION_REFUSED];
+      }
+      if (typeof notePath !== "string") {
+        return [{ ok: false, reason: "invalid-note-path" }];
+      }
+      return attachFromRendererPaths(notePath, sourcePaths);
+    },
+  );
+
+  ipcMain.handle(
+    "attachment:inspect",
+    async (
+      e,
+      notePath: unknown,
+      href: unknown,
+    ): Promise<AttachmentInspection> => {
+      if (!isTrustedAttachmentSender(e)) {
+        return {
+          status: "outside",
+          leaf: "",
+          size: null,
+          kind: "File",
+          allowed: false,
+        };
+      }
+      if (!(await attachNoteReadable(notePath))) {
+        return {
+          status: "outside",
+          leaf: "",
+          size: null,
+          kind: "File",
+          allowed: false,
+        };
+      }
+      const r = await resolveAttachmentTarget(notePath, href);
+      const leaf = r.ok ? r.leaf : (r.leaf ?? "");
+      const status: AttachmentInspection["status"] = r.ok
+        ? "ok"
+        : r.reason === "missing"
+          ? "missing"
+          : "outside";
+      return {
+        status,
+        leaf,
+        size: r.ok ? r.size : null,
+        kind: leaf ? attachmentKindLabel(leaf) : "File",
+        allowed: leaf ? isAllowedAttachmentName(leaf) : false,
+      };
+    },
+  );
+
+  ipcMain.handle(
+    "attachment:reveal",
+    async (e, notePath: unknown, href: unknown): Promise<boolean> => {
+      if (!isTrustedAttachmentSender(e)) return false;
+      if (!(await attachNoteReadable(notePath))) return false;
+      const r = await resolveAttachmentTarget(notePath, href);
+      if (!r.ok) return false;
+      shell.showItemInFolder(r.absolutePath);
+      return true;
+    },
+  );
+
+  // Ctrl+Click on an attachment chip. One window at a time; a second request
+  // while one is showing is declined quietly.
+  let attachOpenPromptActive = false;
+
+  ipcMain.handle(
+    "attachment:open",
+    async (
+      e,
+      notePath: unknown,
+      href: unknown,
+    ): Promise<"opened" | "blocked" | "missing" | "failed"> => {
+      if (!isTrustedAttachmentSender(e)) return "blocked";
+      if (!(await attachNoteReadable(notePath))) return "blocked";
+      if (attachOpenPromptActive) return "blocked";
+      attachOpenPromptActive = true;
+      try {
+        return await openAttachmentFlow(
+          {
+            resolve: resolveAttachmentTarget,
+            inspect: inspectAttachmentForOpen,
+            openPath: (p) => shell.openPath(p),
+            showWindow: async (text) => {
+              const { response } = await dialog.showMessageBox(mainWindow!, {
+                type: "info",
+                buttons: text.buttons,
+                defaultId: 0,
+                cancelId: 1,
+                noLink: true,
+                title: text.title,
+                message: text.message,
+                detail: text.detail,
+              });
+              return response;
+            },
+            reveal: (p) => shell.showItemInFolder(p),
+          },
+          notePath,
+          href,
+        );
+      } finally {
+        attachOpenPromptActive = false;
+      }
+    },
+  );
+
+  // Ctrl+Click on a link to a local file that is not an attachment of the
+  // note. The only thing this does is select the file in the file manager; it
+  // reads nothing and opens nothing, so the target is not limited to the
+  // workspace. Network locations are refused before any disk access.
+  ipcMain.handle(
+    "link:reveal-local",
+    async (
+      e,
+      notePath: unknown,
+      href: unknown,
+    ): Promise<LocalLinkRevealResult> => {
+      if (!isTrustedAttachmentSender(e)) return "refused";
+      return revealLocalLink(
+        {
+          exists: async (p) => {
+            try {
+              await fs.stat(p);
+              return true;
+            } catch {
+              return false;
+            }
+          },
+          show: (p) => shell.showItemInFolder(p),
+        },
+        notePath,
+        href,
+      );
+    },
+  );
+
   // --- Recent files ---
   ipcMain.handle("recent-files:get", async () => {
     return readRecentFiles();
@@ -2021,8 +2664,54 @@ function registerIpcHandlers() {
     return [];
   });
 
+  // One drop prompt at a time. A second request while one is showing is
+  // declined quietly instead of stacking dialogs.
+  let openPromptActive = false;
+
+  // Opening by path: recents, OS double-click, argv, a sidebar click and a
+  // dropped file all arrive here. Granted paths and paths inside a workspace
+  // pass without a question. A markdown or text file that is not granted (a
+  // file dragged onto the window) gets one native confirm; "Open" grants it.
+  async function allowOpenPath(filePath: unknown): Promise<boolean> {
+    try {
+      await pathGuard.assertAllowed(filePath, { mode: "read" });
+      return true;
+    } catch (err) {
+      if (!isPathRefused(err)) throw err;
+      if (
+        err.reason === "not-granted" &&
+        typeof filePath === "string" &&
+        MARKDOWN_EXT_RE.test(filePath)
+      ) {
+        if (openPromptActive) {
+          notifyPathRefused("use");
+          return false;
+        }
+        openPromptActive = true;
+        try {
+          const { response } = await dialog.showMessageBox(mainWindow!, {
+            type: "question",
+            buttons: ["Cancel", "Open"],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+            title: "Open file",
+            message: `Open ${path.basename(filePath)} from ${path.dirname(filePath)}?`,
+          });
+          if (response !== 1) return false;
+        } finally {
+          openPromptActive = false;
+        }
+        return pathGuard.grantFile(filePath);
+      }
+      notifyPathRefused("use");
+      return false;
+    }
+  }
+
   // Open a specific file by path (used by Recent Files)
   ipcMain.handle("file:open-path", async (_e, filePath: string) => {
+    if (!(await allowOpenPath(filePath))) return null;
     try {
       const stat = await fs.stat(filePath);
       const fileSize = stat.size;
@@ -2181,6 +2870,16 @@ function registerIpcHandlers() {
   // Renderer reports its currently-open file so the watcher can live-reload it
   // (Phase 12d-pre). `null` when no document is open.
   ipcMain.handle("watch:set-open-file", async (_e, filePath: string | null) => {
+    if (filePath === null) {
+      setCurrentOpenFile(null);
+      return;
+    }
+    try {
+      await allowPath(filePath, "read");
+    } catch (err) {
+      if (isPathRefused(err)) return;
+      throw err;
+    }
     setCurrentOpenFile(filePath);
   });
 
@@ -2225,6 +2924,12 @@ function registerIpcHandlers() {
         typeof showEmptyFolders === "boolean"
           ? showEmptyFolders
           : readSettings().showEmptyFolders !== false;
+      try {
+        await allowPath(folderPath, "read");
+      } catch (err) {
+        if (isPathRefused(err)) return [];
+        throw err;
+      }
       return readDirectoryTree(folderPath, flag);
     },
   );
@@ -2332,6 +3037,7 @@ function registerIpcHandlers() {
   // --- Sidebar file operations ---
   ipcMain.handle("sidebar:show-in-folder", async (_e, filePath: string) => {
     try {
+      await allowPath(filePath, "read");
       shell.showItemInFolder(filePath);
       return true;
     } catch (err) {
@@ -2348,23 +3054,28 @@ function registerIpcHandlers() {
     async (
       _e,
       filePath: string,
-    ): Promise<{ folders: string[]; assetCount: number }> => {
+    ): Promise<{
+      folders: string[];
+      assetCount: number;
+      totalBytes: number;
+    }> => {
       try {
+        await allowPath(filePath, "read");
         const dir = path.dirname(filePath);
         const folders = await findAssetFoldersForFile(filePath);
+        // Files at any depth (attachments live in <folder>/files/), plus
+        // their total size. A folder that vanished counts as empty.
         let assetCount = 0;
+        let totalBytes = 0;
         for (const folder of folders) {
-          try {
-            const entries = await fs.readdir(path.join(dir, folder));
-            assetCount += entries.length;
-          } catch {
-            // Folder vanished between findAssetFoldersForFile and now — skip
-          }
+          const sum = await summarizeFolder(path.join(dir, folder));
+          assetCount += sum.fileCount;
+          totalBytes += sum.totalBytes;
         }
-        return { folders, assetCount };
+        return { folders, assetCount, totalBytes };
       } catch (err) {
         console.error("[sidebar:get-asset-summary] failed:", err);
-        return { folders: [], assetCount: 0 };
+        return { folders: [], assetCount: 0, totalBytes: 0 };
       }
     },
   );
@@ -2376,6 +3087,7 @@ function registerIpcHandlers() {
       // renderer keeps the same call signature; we just route through the
       // trash store.
       try {
+        await allowPath(filePath, "delete");
         // Discover asset folders BEFORE moving — once the .md is in trash,
         // findAssetFoldersForFile can't read its content to find references.
         let assetFolderNames: string[] = [];
@@ -2415,6 +3127,7 @@ function registerIpcHandlers() {
     "sidebar:delete-permanently",
     async (_e, filePath: string, includeAssets: boolean = false) => {
       try {
+        await allowPath(filePath, "delete");
         let foldersToDelete: string[] = [];
         if (includeAssets) {
           try {
@@ -2464,8 +3177,13 @@ function registerIpcHandlers() {
       reason?: "collision" | "error";
     }> => {
       try {
+        // Moving removes the source (needs a workspace root, not just a file
+        // grant) and creates at the destination.
+        await allowPath(srcPath, "delete");
+        await allowPath(destDir, "create");
         const filename = path.basename(srcPath);
         const newPath = path.join(destDir, filename);
+        await allowPath(newPath, "create");
         // No-op if already in target dir
         if (path.resolve(newPath) === path.resolve(srcPath)) {
           return { ok: true, newPath: srcPath.replace(/\\/g, "/") };
@@ -2537,9 +3255,11 @@ function registerIpcHandlers() {
           // colliding asset folders for a file move). `fs.rm` with recursive
           // handles both a file and a directory destination.
           if (destExists) {
+            await allowPath(newPath, "delete");
             await fs.rm(newPath, { recursive: true, force: true });
           }
           for (const name of collidingAssetFolders) {
+            await allowPath(path.join(destDir, name), "delete");
             await fs.rm(path.join(destDir, name), {
               recursive: true,
               force: true,
@@ -2595,6 +3315,10 @@ function registerIpcHandlers() {
           });
         }
 
+        // The moved note keeps working even where a file grant (not a root)
+        // is what covers it.
+        if (!isDirectory) await pathGuard.grantFile(newPath);
+
         return { ok: true, newPath: newPath.replace(/\\/g, "/") };
       } catch (err) {
         console.error("[sidebar:move-file] failed:", err);
@@ -2617,8 +3341,12 @@ function registerIpcHandlers() {
         ) {
           return null;
         }
+        // A rename takes the old name away (needs a workspace root) and
+        // creates the new one beside it.
+        await allowPath(oldPath, "delete");
         const dir = path.dirname(oldPath);
         const newPath = path.join(dir, newName);
+        await allowPath(newPath, "create");
         if (newPath === oldPath) return oldPath;
         try {
           await fs.access(newPath);
@@ -2685,6 +3413,10 @@ function registerIpcHandlers() {
           });
         }
 
+        // The renamed note keeps working even where a file grant (not a root)
+        // is what covers it.
+        await pathGuard.grantFile(newPath);
+
         return newPath.replace(/\\/g, "/");
       } catch (err) {
         console.error("[sidebar:rename-file] failed:", err);
@@ -2750,6 +3482,7 @@ function registerIpcHandlers() {
     async (_e, parentDir: string, name: string) => {
       try {
         if (isInvalidEntryName(name)) return null;
+        await allowPath(parentDir, "create");
         const trimmed = name.trim();
         // Auto-append `.md` when the name has no extension. A trailing dot or a
         // leading-dot-only name (e.g. ".gitignore") counts as "no real stem
@@ -2773,6 +3506,7 @@ function registerIpcHandlers() {
     async (_e, parentDir: string, name: string) => {
       try {
         if (isInvalidEntryName(name)) return null;
+        await allowPath(parentDir, "create");
         const trimmed = name.trim();
         const newPath = await resolveFreePath(parentDir, trimmed, "");
         await fs.mkdir(newPath);
@@ -2838,6 +3572,7 @@ function registerIpcHandlers() {
     // the serialized write chain (no read-modify-write gap).
     const rest: AppSettings = { ...incoming };
     delete rest.workspaces;
+    delete rest.attachFileToolbarAdded;
 
     // Detect first-time archive folder pick → apply daily-and-older
     // archive routing defaults (without overriding any user-set tier).
@@ -2862,6 +3597,11 @@ function registerIpcHandlers() {
       // Every settings:set write carries the marker, so a later deliberately
       // chosen 16 is never reset (also covers fresh installs).
       [FONT_SIZE_MIGRATION_KEY]: true,
+      // Never lost to a renderer snapshot, and never set here: only the
+      // startup migration decides it (see `migrateAttachToolbarOnStartup`).
+      ...(current[ATTACH_TOOLBAR_MIGRATION_KEY] === true
+        ? { [ATTACH_TOOLBAR_MIGRATION_KEY]: true }
+        : {}),
       recovery: nextRecovery ?? previous.recovery,
       // Preserve whatever the workspaces:* handlers last wrote to disk.
       workspaces: current.workspaces,
@@ -2904,13 +3644,28 @@ function registerIpcHandlers() {
 
   // --- Snapshot recovery (Phase 13a) ---
 
+  // `absolutePath` here is the note whose history is asked for (a key into the
+  // snapshot store, not a file that is read), but it must still be a note the
+  // person has opened or that sits in a workspace.
   ipcMain.handle("snapshot:list", async (_e, absolutePath: string) => {
+    try {
+      await allowPath(absolutePath, "read");
+    } catch (err) {
+      if (isPathRefused(err)) return [];
+      throw err;
+    }
     return listSnapshots(absolutePath);
   });
 
   ipcMain.handle(
     "snapshot:read",
     async (_e, absolutePath: string, snapshotId: string) => {
+      try {
+        await allowPath(absolutePath, "read");
+      } catch (err) {
+        if (isPathRefused(err)) return null;
+        throw err;
+      }
       return readSnapshot(absolutePath, snapshotId);
     },
   );
@@ -2926,11 +3681,30 @@ function registerIpcHandlers() {
         targetPath?: string;
       },
     ) => {
-      return restoreSnapshot(args.absolutePath, {
+      try {
+        await allowPath(args?.absolutePath, "read");
+        // `overwrite` writes to the target (or the note itself); `as-new-file`
+        // makes a sibling of the note.
+        if (args.mode === "overwrite") {
+          await allowPath(args.targetPath ?? args.absolutePath, "write");
+        } else {
+          await allowPath(args.absolutePath, "write");
+        }
+      } catch (err) {
+        if (isPathRefused(err)) return null;
+        throw err;
+      }
+      const restored = await restoreSnapshot(args.absolutePath, {
         snapshotId: args.snapshotId,
         mode: args.mode,
         targetPath: args.targetPath,
       });
+      // A "(restored ...)" copy next to a granted note is derived here from
+      // the note's own name, so it stays reachable.
+      if (restored && args.mode !== "overwrite") {
+        await pathGuard.grantFile(restored.newPath);
+      }
+      return restored;
     },
   );
 
@@ -2967,6 +3741,9 @@ function registerIpcHandlers() {
       },
     ) => {
       try {
+        // The merged file lands on the note itself (overwrite) or beside it
+        // (as-new-file); either way the note must be one the guard allows.
+        await allowPath(args?.filePath, "write", "save");
         const settings = readSettingsWithRecovery().recovery;
         const device = await getDeviceRecord(app.getPath("userData"));
         const deviceName = deviceNameFromSettings(settings);
@@ -3023,6 +3800,8 @@ function registerIpcHandlers() {
           }
         }
         await fs.writeFile(target, args.content, "utf-8");
+        // Named here from the note's own name, so it stays reachable.
+        await pathGuard.grantFile(target);
         scheduleSnapshotWrite(target, args.content, "user");
         return { savedPath: target.replace(/\\/g, "/") };
       } catch (err) {
@@ -3135,9 +3914,12 @@ function registerIpcHandlers() {
 
   // Pulled by the renderer on mount to pick up a file passed via OS launch
   // (e.g. double-clicking a .md in Explorer). One-shot — clears after read.
-  ipcMain.handle("app:get-pending-file", () => {
+  ipcMain.handle("app:get-pending-file", async () => {
     const p = pendingFilePath;
     pendingFilePath = null;
+    // The OS handed this path to main (argv), so it is granted here and
+    // opening it does not show the drop prompt.
+    if (p) await pathGuard.grantFile(p);
     return p;
   });
 
@@ -3165,6 +3947,8 @@ function registerIpcHandlers() {
           sandbox: true,
         },
       });
+
+      pdfWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
 
       try {
         await pdfWindow.loadFile(tempPath);
@@ -3209,15 +3993,27 @@ protocol.registerSchemesAsPrivileged([
 app.whenReady().then(() => {
   // Must run before the renderer's first settings:get.
   migrateFontSizeOnStartup();
+  migrateAttachToolbarOnStartup();
 
-  // Handle pennivo-file:// protocol — serves local files by absolute path
+  // Handle pennivo-file:// protocol — serves local image files by absolute
+  // path. Non-image requests are refused without echoing the path.
   protocol.handle("pennivo-file", (request) => {
     // URL format: pennivo-file:///C:/path/to/image.png
-    const filePath = decodeURIComponent(
-      request.url.replace("pennivo-file:///", ""),
-    );
+    const filePath = imagePathFromPennivoFileUrl(request.url);
+    if (filePath === null) {
+      return new Response(null, { status: 403 });
+    }
     return net.fetch(pathToFileURL(filePath).href);
   });
+
+  // Deny every web permission the app does not use (camera, microphone,
+  // geolocation, notifications, ...). Clipboard stays for paste and copy.
+  session.defaultSession.setPermissionRequestHandler(
+    (_wc, permission, callback) => callback(isPermissionAllowed(permission)),
+  );
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) =>
+    isPermissionAllowed(permission),
+  );
 
   // --- Content Security Policy ---
   const isDev = !!process.env.VITE_DEV_SERVER_URL;
@@ -3245,6 +4041,13 @@ app.whenReady().then(() => {
         "Content-Security-Policy": [csp],
       },
     });
+  });
+
+  // Files the person opened or saved before (recent-files.json) stay granted
+  // across restarts. Not awaited: each is granted at once by its typed path,
+  // and a slow network path must not hold the window back.
+  void readRecentFiles().then((recents) => {
+    for (const p of recents) void pathGuard.grantFile(p);
   });
 
   registerIpcHandlers();

@@ -33,6 +33,7 @@ export {
   extractReferencedFolders,
   decodeImageUrlSpaces,
   encodeImageUrlSpaces,
+  withoutOtherNotesFolders,
 } from "./assetNormalizer";
 
 export {
@@ -45,6 +46,10 @@ export {
 export {
   REF_DEF_RE,
   INLINE_URL_RE,
+  MD_DEST_PATTERN,
+  inlineUrlRegex,
+  unescapeMdDest,
+  escapeMdDestParens,
   segments,
   normalizePosix,
   dirname,
@@ -188,3 +193,103 @@ export {
   FONT_SIZE_MIGRATION_KEY,
   migrateUnchosenFontSize,
 } from "./fontSizeMigration";
+export {
+  IMAGE_EXTENSIONS,
+  hasImageExtension,
+  imagePathFromPennivoFileUrl,
+} from "./imageFileUrl";
+export { isPermissionAllowed } from "./permissions";
+export {
+  type PathCompareOptions,
+  type PathPlatform,
+  isAcceptableAbsolutePath,
+  normalizePathForCompare,
+  isSamePath,
+  isInsidePath,
+  isSameOrInsidePath,
+} from "./pathContainment";
+export { isValidTrashId, isValidSnapshotId } from "./storeIds";
+export {
+  PATH_REFUSED_SAVE_MESSAGE,
+  PATH_REFUSED_USE_MESSAGE,
+  type PathRefusalAction,
+  pathRefusalMessage,
+} from "./pathRefusal";
+export {
+  ATTACHMENTS_SUBFOLDER,
+  MAX_ATTACHMENT_BYTES,
+  MAX_NOTE_ATTACHMENT_BYTES,
+  ATTACHMENT_EXTENSIONS,
+  type AttachmentRefusalReason,
+  type AttachmentRecord,
+  type AttachResult,
+  type AttachRefusalInfo,
+  type AttachmentStatus,
+  type AttachmentInspection,
+  type SanitizeResult,
+  type ParseHrefResult,
+  sanitizeAttachmentName,
+  attachmentExtension,
+  isAllowedAttachmentName,
+  attachmentNameWithSuffix,
+  buildAttachmentHref,
+  buildAttachmentMarkdown,
+  parseAttachmentHref,
+  attachmentKindLabel,
+  attachmentFolderNameForNote,
+  formatAttachmentSize,
+  rewriteAttachmentLinks,
+  rewriteImageLinks,
+  rewriteSaveAsLinks,
+  copyAttachmentsPromptText,
+  copyAssetsPromptText,
+  attachConfirmText,
+  type SaveAsAttachmentRewrite,
+  type SaveAsResult,
+  type ConfirmText,
+} from "./attachments";
+export {
+  ATTACH_TOOLBAR_MIGRATION_KEY,
+  insertAttachFileInLayout,
+  migrateAttachFileToolbar,
+  type AttachToolbarMigrationResult,
+} from "./toolbarMigration";
+export {
+  ZIP_EOCD_SIGNATURE,
+  ZIP_CENTRAL_SIGNATURE,
+  ZIP_LOCAL_SIGNATURE,
+  ZIP_MAX_TAIL_BYTES,
+  ZIP_MAX_DIRECTORY_BYTES,
+  ZIP_MAX_ENTRIES,
+  ZIP_LOCAL_FIXED_BYTES,
+  decodeZipName,
+  findZipEnd,
+  parseZipCentralDirectory,
+  zipLocalHeaderLength,
+  type ZipFailureReason,
+  type ZipFailure,
+  type ZipEnd,
+  type ZipEntry,
+  type ZipEndResult,
+  type ZipEntriesResult,
+} from "./zipDirectory";
+export {
+  CONTENT_TYPES_ENTRY,
+  attachmentHoverText,
+  attachmentNotOpenedText,
+  attachmentOpenKind,
+  isContentTypesEntryName,
+  macroVerdictFromEntries,
+  normalizeZipEntryName,
+  type AttachmentNotOpenedReason,
+  type AttachmentNotOpenedText,
+  type AttachmentOpenKind,
+  type MacroVerdict,
+} from "./attachmentOpen";
+export {
+  classifyLinkTarget,
+  localLinkHoverText,
+  localLinkNoticeText,
+  type LinkTarget,
+  type LocalLinkRevealResult,
+} from "./localLink";

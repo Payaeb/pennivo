@@ -1,4 +1,11 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import {
+  useState,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useCallback,
+  useMemo,
+} from "react";
 import { fuzzyMatch } from "../../utils/fuzzyMatch";
 import "./CommandPalette.css";
 
@@ -29,12 +36,13 @@ export function CommandPalette({
   const listRef = useRef<HTMLDivElement>(null);
 
   // Reset state when opened
-  useEffect(() => {
+  // A layout effect runs before the browser can dispatch another key event, so
+  // keys typed right after the shortcut land in the input, not the editor.
+  useLayoutEffect(() => {
     if (visible) {
       setQuery("");
       setSelectedIndex(0);
-      // Focus input after overlay renders
-      requestAnimationFrame(() => inputRef.current?.focus());
+      inputRef.current?.focus();
     }
   }, [visible]);
 

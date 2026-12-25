@@ -439,6 +439,27 @@ export function createCapacitorPlatform(): PennivoPlatform {
       notSupported("saveImage");
     },
     pickImage: (_filePath) => pickImageViaInput(),
+    pickAttachment: (_notePath) => {
+      notSupported("pickAttachment");
+    },
+    attachFromPath: (_notePath, _sourcePath) => {
+      notSupported("attachFromPath");
+    },
+    attachFromPaths: (_notePath, _sourcePaths) => {
+      notSupported("attachFromPaths");
+    },
+    inspectAttachment: (_notePath, _href) => {
+      notSupported("inspectAttachment");
+    },
+    revealAttachment: (_notePath, _href) => {
+      notSupported("revealAttachment");
+    },
+    openAttachment: (_notePath, _href) => {
+      notSupported("openAttachment");
+    },
+    revealLocalLink: (_notePath, _href) => {
+      notSupported("revealLocalLink");
+    },
 
     openFile: async () => {
       // On Android, openFile delegates to the SAF picker
@@ -480,7 +501,7 @@ export function createCapacitorPlatform(): PennivoPlatform {
           encoding: Encoding.UTF8,
           recursive: true,
         });
-        return filename;
+        return { filePath: filename };
       } catch (err) {
         console.error("[Pennivo] saveFileAs failed:", err);
         return null;
@@ -760,6 +781,7 @@ export function createCapacitorPlatform(): PennivoPlatform {
     // File-from-OS — no-op on mobile
     getPendingFilePath: () => Promise.resolve(null),
     onFileOpenFromOS: (_cb) => noop,
+    onPathRefused: (_cb) => noop,
 
     // Auto-update — no-op on mobile (handled by app stores)
     onUpdateAvailable: (_cb) => noop,

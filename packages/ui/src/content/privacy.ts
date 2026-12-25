@@ -9,7 +9,7 @@
 
 export const PRIVACY_TEXT = `# Pennivo Privacy Notice
 
-Last updated: 2026-05-11
+Last updated: 2026-12-24
 
 Pennivo is an offline-first editor. Your documents stay on your device unless you explicitly configure something that moves them.
 
@@ -21,6 +21,7 @@ Pennivo is an offline-first editor. Your documents stay on your device unless yo
   - macOS: \`~/Library/Application Support/Pennivo/snapshots/\`
   - Linux: \`~/.config/Pennivo/snapshots/\`
 - **Trash** (soft-deleted files) lives next to snapshots in \`<userData>/trash/\`. Entries are kept for the configured retention period (default 30 days), then permanently deleted on the next launch sweep.
+- **Attached files** are copied into a folder next to the note (\`<note name>-md-images/files/\`) and travel with it. Snapshots and the archive folder hold the note's text only, never attached files. The trash keeps a deleted note's attached files for the retention period. Pennivo never uploads attached files. Ctrl+Click opens a document, image, audio or video attachment in your default app. Pennivo does not open Office files that contain macros, or any other type of file. To look for macros, Pennivo reads part of the file on your computer. Nothing is sent anywhere. "Show in folder" shows the file in your file manager. Ctrl+Click on a link to a file on your computer shows that file in your file manager. Pennivo does not open it and does not follow links to network locations.
 
 ## Optional archive folder
 

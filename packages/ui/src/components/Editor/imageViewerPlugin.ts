@@ -131,6 +131,14 @@ export function createImageViewerPlugin(
         const t = e.target;
         if (t instanceof HTMLImageElement && isLoadedImage(t)) show(t);
       };
+      // The badge is also hidden by scroll, resize and blur. The browser does
+      // not send a new mouseover while the pointer stays on the same image, so
+      // moving inside the image brings the badge back.
+      const onMove = (e: MouseEvent) => {
+        if (!badge.hidden) return;
+        const t = e.target;
+        if (t instanceof HTMLImageElement && isLoadedImage(t)) show(t);
+      };
       const onOut = (e: MouseEvent) => {
         if (e.target instanceof HTMLImageElement) scheduleHide();
       };
@@ -148,6 +156,7 @@ export function createImageViewerPlugin(
       };
 
       view.dom.addEventListener("mouseover", onOver);
+      view.dom.addEventListener("mousemove", onMove);
       view.dom.addEventListener("mouseout", onOut);
       badge.addEventListener("mouseenter", cancelHide);
       badge.addEventListener("mouseleave", scheduleHide);
@@ -165,6 +174,7 @@ export function createImageViewerPlugin(
         destroy: () => {
           if (hideTimer) clearTimeout(hideTimer);
           view.dom.removeEventListener("mouseover", onOver);
+          view.dom.removeEventListener("mousemove", onMove);
           view.dom.removeEventListener("mouseout", onOut);
           window.removeEventListener("scroll", onScroll, true);
           window.removeEventListener("resize", onScroll);

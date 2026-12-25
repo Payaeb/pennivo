@@ -17,6 +17,8 @@ import {
   relativeFromDir,
   isRelativeLink,
   splitFragment,
+  unescapeMdDest,
+  escapeMdDestParens,
 } from "./linkSyntax";
 
 /** A single markdown file in the workspace. */
@@ -114,13 +116,16 @@ function mapMovedTarget(
  * new URL, or null when nothing should change.
  */
 function rewriteUrl(
-  url: string,
+  rawUrl: string,
   referrerOldDir: string,
   referrerNewDir: string,
   oldPath: string,
   newPath: string,
   isDirectory: boolean,
 ): string | null {
+  // The destination as written may carry backslash escapes (`\(`); work on the
+  // real path and escape parentheses again when a changed link is written.
+  const url = unescapeMdDest(rawUrl);
   if (!isRelativeLink(url)) return null;
   const { path: pathPart, frag } = splitFragment(url);
   if (pathPart === "") return null; // e.g. just "#frag" handled above, be safe
@@ -135,7 +140,7 @@ function rewriteUrl(
   const newRel = relativeFromDir(referrerNewDir, newTarget);
 
   const newUrl = `${newRel}${frag}`;
-  return newUrl === url ? null : newUrl;
+  return newUrl === url ? null : escapeMdDestParens(newUrl);
 }
 
 /**

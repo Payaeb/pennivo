@@ -226,6 +226,7 @@ const EDITOR_ONLY = [
   "bullet-zoom",
   "find-match",
   "meta-chip",
+  "attach-chip",
   "contenteditable",
 ];
 
@@ -296,6 +297,58 @@ test("export html and pdf contain the document and no editor chrome", async () =
   expect(pdf.length).toBeLessThan(400_000);
   // PDF export still draws the local image (embedded as an image XObject).
   expect(pdf.toString("latin1")).toMatch(/\/Subtype\s*\/Image/);
+});
+
+test("exports leave out the link hover bar and everything of the open feature", async () => {
+  test.setTimeout(120_000);
+  await mkdir(OUT_DIR, { recursive: true });
+  await launch({
+    "att.md": [
+      "# Attach",
+      "",
+      "See [Plan](./att-md-images/files/Plan.pdf) now.",
+      "",
+    ].join("\n"),
+  });
+  await mkdir(path.join(workspaceDir, "att-md-images", "files"), {
+    recursive: true,
+  });
+  await writeFile(
+    path.join(workspaceDir, "att-md-images", "files", "Plan.pdf"),
+    Buffer.alloc(2048, 1),
+  );
+  const docPath = path.join(workspaceDir, "att.md").replace(/\\/g, "/");
+  await window.locator(`[data-path="${docPath}"]`).click();
+  await window.waitForSelector(".ProseMirror .attach-chip__icon", {
+    timeout: 15_000,
+  });
+
+  // Hover the chip so the hover bar is on screen while the export runs.
+  await window.locator(".ProseMirror .attach-chip__name").hover();
+  await expect(window.locator(".link-url-preview")).toContainText(
+    "Ctrl+Click to open",
+  );
+
+  const htmlPath = path.join(OUT_DIR, "attach.html");
+  const pdfPath = path.join(OUT_DIR, "attach.pdf");
+  await runExport("html", htmlPath);
+  await runExport("pdf", pdfPath);
+  const html = await readFile(htmlPath, "utf-8");
+  for (const needle of [
+    "link-url-preview",
+    "Ctrl+Click",
+    "Alt+Enter",
+    "show in folder",
+    "att-md-images",
+    "attach-chip",
+    "<button",
+  ]) {
+    expect(html, `export must not contain ${needle}`).not.toContain(needle);
+  }
+  expect(html).toContain("Plan");
+  const pdf = (await readFile(pdfPath)).toString("latin1");
+  expect(pdf).not.toContain("Ctrl+Click");
+  expect(pdf).not.toContain("att-md-images");
 });
 
 test("real markdown file exports cleanly", async () => {

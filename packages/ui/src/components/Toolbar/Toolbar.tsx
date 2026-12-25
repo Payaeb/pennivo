@@ -332,6 +332,8 @@ function renderActionButton(
       return btn("link", "Link", <LinkIcon />, disabled);
     case "image":
       return btn("image", "Image", <ImageIcon />, disabled);
+    case "attachFile":
+      return btn("attachFile", "Attach file", <PaperclipIcon />, disabled);
     case "code":
       return btn("code", "Code", <CodeIcon />, disabled);
     case "table":
@@ -430,6 +432,21 @@ function ImageIcon() {
       <rect x="2" y="3.5" width="12" height="9" rx="1.5" />
       <path d="M2 10l3-2.5 2.5 2 2.5-3L14 10" />
       <circle cx="5.5" cy="7" r="1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+function PaperclipIcon() {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    >
+      <path d="M13 7.5 8.1 12.4a3 3 0 0 1-4.2-4.2l5-5a2 2 0 0 1 2.8 2.8L6.7 11a1 1 0 0 1-1.4-1.4L9.8 5.1" />
     </svg>
   );
 }

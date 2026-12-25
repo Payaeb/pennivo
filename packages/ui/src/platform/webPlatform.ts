@@ -111,6 +111,42 @@ export function createWebPlatform(): PennivoPlatform {
       warnUnsupported("pickImage");
       return null;
     },
+    pickAttachment: async () => {
+      warnUnsupported("pickAttachment");
+      return { ok: false, reason: "not-local" };
+    },
+    attachFromPath: async () => {
+      warnUnsupported("attachFromPath");
+      return { ok: false, reason: "not-local" };
+    },
+    attachFromPaths: async (_notePath, sourcePaths) => {
+      warnUnsupported("attachFromPaths");
+      return sourcePaths.map(
+        () => ({ ok: false, reason: "not-local" }) as const,
+      );
+    },
+    inspectAttachment: async () => {
+      warnUnsupported("inspectAttachment");
+      return {
+        status: "outside",
+        leaf: "",
+        size: null,
+        kind: "File",
+        allowed: false,
+      };
+    },
+    revealAttachment: async () => {
+      warnUnsupported("revealAttachment");
+      return false;
+    },
+    openAttachment: async () => {
+      warnUnsupported("openAttachment");
+      return "blocked";
+    },
+    revealLocalLink: async () => {
+      warnUnsupported("revealLocalLink");
+      return "refused";
+    },
     openFile: async () => {
       warnUnsupported("openFile");
       return null;
@@ -314,6 +350,7 @@ export function createWebPlatform(): PennivoPlatform {
     // File-from-OS — not applicable in browser
     getPendingFilePath: () => Promise.resolve(null),
     onFileOpenFromOS: () => noop,
+    onPathRefused: () => noop,
 
     // Auto-update — not applicable in browser
     onUpdateAvailable: () => noop,

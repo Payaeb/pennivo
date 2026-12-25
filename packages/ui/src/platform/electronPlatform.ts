@@ -31,9 +31,20 @@ export function createElectronPlatform(): PennivoPlatform {
     saveImage: (filePath, buffer, mimeType) =>
       api.saveImage(filePath, buffer, mimeType),
     pickImage: (filePath) => api.pickImage(filePath),
+    pickAttachment: (notePath) => api.pickAttachment(notePath),
+    attachFromPath: (notePath, sourcePath) =>
+      api.attachFromPath(notePath, sourcePath),
+    attachFromPaths: (notePath, sourcePaths) =>
+      api.attachFromPaths(notePath, sourcePaths),
+    inspectAttachment: (notePath, href) =>
+      api.inspectAttachment(notePath, href),
+    revealAttachment: (notePath, href) => api.revealAttachment(notePath, href),
+    openAttachment: (notePath, href) => api.openAttachment(notePath, href),
+    revealLocalLink: (notePath, href) => api.revealLocalLink(notePath, href),
     openFile: () => api.openFile(),
     saveFile: (filePath, content) => api.saveFile(filePath, content),
-    saveFileAs: (content, defaultPath) => api.saveFileAs(content, defaultPath),
+    saveFileAs: (content, defaultPath, currentPath) =>
+      api.saveFileAs(content, defaultPath, currentPath),
     confirmDiscard: () => api.confirmDiscard(),
     setDirty: (dirty) => api.setDirty(dirty),
     closeAfterSave: () => api.closeAfterSave(),
@@ -106,6 +117,7 @@ export function createElectronPlatform(): PennivoPlatform {
     // File-from-OS
     getPendingFilePath: () => api.getPendingFilePath(),
     onFileOpenFromOS: (cb) => api.onFileOpenFromOS(cb),
+    onPathRefused: (cb) => api.onPathRefused(cb),
 
     // Auto-update
     onUpdateAvailable: (cb) => api.onUpdateAvailable(cb),

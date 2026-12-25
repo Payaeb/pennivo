@@ -21,7 +21,14 @@
  *  - Nested lists inside collapsed items: collapsing is CSS-only (a class that
  *    hides the nested list), so the content is present in the DOM. Stripping
  *    the class is what makes the export contain it.
+ *
+ * Attached files: a link to a file attached to the note
+ * (`./<note>-md-images/files/<name>`) is exported as its text only. The
+ * export keeps the file name but no link, no chip and no path, because the
+ * attached file does not travel with a PDF or an HTML export.
  */
+
+import { parseAttachmentHref } from "@pennivo/core";
 
 /** Elements that exist only for editing. Removed with their subtree. */
 export const EXPORT_REMOVE_SELECTORS: readonly string[] = [
@@ -44,6 +51,9 @@ export const EXPORT_REMOVE_SELECTORS: readonly string[] = [
   ".ProseMirror-gapcursor",
   // Editor.tsx link hover preview
   ".link-url-preview",
+  // attachmentChipPlugin: file icon, size text and "Show in folder" button
+  ".attach-chip__icon",
+  ".attach-chip__tail",
 ];
 
 /** Exact class names that are editor state, not content. */
@@ -60,6 +70,7 @@ const STRIP_CLASS_PREFIXES: readonly string[] = [
   "find-match", // find/replace highlights (find-match, find-match--current)
   "meta-chip", // taskMetaChipsPlugin label/date chips (text is kept)
   "collapse-toggle",
+  "attach-chip", // attachmentChipPlugin name decoration (text is kept)
 ];
 
 function isEditorClass(name: string): boolean {
@@ -67,6 +78,24 @@ function isEditorClass(name: string): boolean {
     STRIP_CLASSES.has(name) ||
     STRIP_CLASS_PREFIXES.some((prefix) => name.startsWith(prefix))
   );
+}
+
+/**
+ * True for the one link shape Pennivo writes for an attached file. The export
+ * does not know the note's path, so the folder is read from the href itself
+ * and must be a per-note images folder (`...-images`).
+ */
+export function isAttachmentLinkHref(href: string): boolean {
+  const m = /^\.\/([^/]+)\/files\/[^/]+$/.exec(href);
+  if (!m) return false;
+  let folder: string;
+  try {
+    folder = decodeURIComponent(m[1]);
+  } catch {
+    return false;
+  }
+  if (!folder.toLowerCase().endsWith("-images")) return false;
+  return parseAttachmentHref(href, folder).ok;
 }
 
 /** Returns editor HTML with editor-only chrome removed. */
@@ -78,6 +107,13 @@ export function sanitizeEditorHtmlForExport(html: string): string {
   for (const selector of EXPORT_REMOVE_SELECTORS) {
     root.querySelectorAll(selector).forEach((el) => el.remove());
   }
+
+  // Attached-file links become plain text (the widgets above are already gone).
+  root.querySelectorAll("a[href]").forEach((el) => {
+    if (isAttachmentLinkHref(el.getAttribute("href") ?? "")) {
+      el.replaceWith(document.createTextNode(el.textContent ?? ""));
+    }
+  });
 
   // A mermaid widget left with no content (it only held a status message).
   root.querySelectorAll(".mermaid-preview-widget").forEach((el) => {

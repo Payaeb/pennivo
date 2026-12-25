@@ -17,6 +17,13 @@ import { callCommand, replaceAll } from "@milkdown/utils";
 import { lift } from "@milkdown/prose/commands";
 import type { EditorView } from "@milkdown/prose/view";
 import { applyListConversion } from "./components/Editor/listConversion";
+import { insertAttachmentLinks } from "./components/Editor/attachmentChipPlugin";
+import { AttachmentToast } from "./components/AttachmentToast/AttachmentToast";
+import {
+  attachmentNoticeForResult,
+  summarizeNotices,
+  type AttachmentNotice,
+} from "./utils/attachmentNotice";
 import {
   bulletZoomKey,
   computeZoomPath,
@@ -134,10 +141,20 @@ import {
   type SearchOptions,
   type SnapshotAuthor,
   splitStableDeferred,
+  type AttachResult,
+  rewriteSaveAsLinks,
+  pathRefusalMessage,
 } from "@pennivo/core";
 import { useTheme } from "./hooks/useTheme";
 import { ErrorBoundary } from "./components/ErrorBoundary/ErrorBoundary";
-import { resolveImagePaths, relativizeImagePaths } from "./utils/imagePaths";
+import {
+  resolveImagePaths,
+  relativizeImagePaths,
+  localImageUrlsToFileUrls,
+  remapImageUrlsForMove,
+} from "./utils/imagePaths";
+import { pathAfterMove } from "./utils/movedPath";
+import { remapEditorImagesForMove } from "./components/Editor/remapImages";
 import { extractFilename } from "./utils/paths";
 import { formatLocalIsoDate } from "./utils/localDate";
 import {
@@ -148,7 +165,7 @@ import {
 } from "./utils/draftStorage";
 import { getPlatform } from "./platform";
 
-// Lazy-loaded components — deferred until first use to reduce startup bundle
+// Lazy-loaded components â€” deferred until first use to reduce startup bundle
 const LazySourceEditor = lazy(() =>
   import("./components/SourceEditor/SourceEditor").then((m) => ({
     default: m.SourceEditor,
@@ -186,11 +203,14 @@ const LazySettingsPanel = lazy(() =>
 );
 
 const AUTO_SAVE_DELAY = 3000;
+// How long after moving the open note a late editor change report may still
+// carry the old folder's image URLs (the editor reports changes 200 ms late).
+const MOVE_REMAP_WINDOW_MS = 1500;
 const DRAFT_SAVE_INTERVAL = 30_000;
 
-const FILE_SIZE_WARN = 500_000; // 500 KB — warn, user chooses mode
-const FILE_SIZE_SOURCE_DEFAULT = 1_000_000; // 1 MB — auto source mode, can switch back with warning
-const FILE_SIZE_SOURCE_LOCKED = 1_500_000; // 1.5 MB — locked to source mode
+const FILE_SIZE_WARN = 500_000; // 500 KB â€” warn, user chooses mode
+const FILE_SIZE_SOURCE_DEFAULT = 1_000_000; // 1 MB â€” auto source mode, can switch back with warning
+const FILE_SIZE_SOURCE_LOCKED = 1_500_000; // 1.5 MB â€” locked to source mode
 
 function getActiveFormats(view: EditorView): Set<ToolbarAction> {
   const active = new Set<ToolbarAction>();
@@ -362,7 +382,7 @@ function AppContent() {
   // --- Auto-update banner state (set when main fires update:available) ---
   const [updateAvailable, setUpdateAvailable] = useState<string | null>(null);
 
-  // --- Recovery modal state (Phase 13a — first UI slice) ---
+  // --- Recovery modal state (Phase 13a â€” first UI slice) ---
   // `recoveryModalOpen` toggles visibility; `recoveryModalMode` swaps between
   // History / Trash / Compare-merge bodies inside the same shell. Trash body
   // and Compare-merge body land in subsequent slices; this slice only wires
@@ -370,7 +390,7 @@ function AppContent() {
   const [recoveryModalOpen, setRecoveryModalOpen] = useState(false);
   const [recoveryModalMode, setRecoveryModalMode] =
     useState<RecoveryModalMode>("history");
-  // Compare & merge selection — the two snapshot IDs picked in History.
+  // Compare & merge selection â€” the two snapshot IDs picked in History.
   // Cleared when the modal closes; preserved when the user temporarily
   // backs out to History (so re-clicking Compare & merge re-uses the pair).
   const [compareMergeSelection, setCompareMergeSelection] =
@@ -390,12 +410,12 @@ function AppContent() {
   // auto-collapse the timeline below 800px without persisting the change.
   const [recoveryModalWidth, setRecoveryModalWidth] = useState(0);
   // Compare-merge body publishes its discard-confirm guard here so the
-  // shell's × / overlay-click can route through it. Null when not in
+  // shell's Ã— / overlay-click can route through it. Null when not in
   // compare-merge mode (or no progress yet); a callable when an interactive
   // close attempt should trigger the discard-confirm.
   const compareMergeCloseGuardRef = useRef<(() => void) | null>(null);
 
-  // --- Cap-exceeded notification state (Phase 13a §2.6) ---
+  // --- Cap-exceeded notification state (Phase 13a Â§2.6) ---
   // `capWarning` mirrors the most-recent `recovery:cap-exceeded` event payload
   // (or `null` when none has fired this session / cap is honored). The toast
   // is one-time-per-session; the banner inside the recovery modal persists
@@ -413,7 +433,7 @@ function AppContent() {
   // --- Trash count state (drives sidebar Trash entry visibility) ---
   const [trashCount, setTrashCount] = useState(0);
 
-  // --- External-change toast state (Phase 13a §2.7) ---
+  // --- External-change toast state (Phase 13a Â§2.7) ---
   // Renders bottom-right when `recovery:external-change-detected` fires. We
   // dedupe per-file with a 1s window so a single open doesn't spawn two
   // toasts (e.g. file:open + file:open-path firing back-to-back).
@@ -422,12 +442,12 @@ function AppContent() {
     // `"external"` = informational (non-open file, or already in sync).
     // `"conflict"` = the OPEN file changed while it had unsaved edits.
     variant: "external" | "conflict";
-    // Snapshot of the new on-disk content — used as the merge "right" side.
+    // Snapshot of the new on-disk content â€” used as the merge "right" side.
     snapshotId?: string;
   } | null>(null);
   // Last external-change snapshotId handled per file path. Dedupes duplicate
   // emits (e.g. the file:open + file:open-path race) by identity rather than a
-  // time window — distinct real changes carry distinct snapshotIds, so a second
+  // time window â€” distinct real changes carry distinct snapshotIds, so a second
   // genuine change is never dropped (which a time window would do).
   const externalChangeLastSnapshotRef = useRef<Record<string, string>>({});
   // Forward-ref to the external-change handler. The subscription effect (which
@@ -441,7 +461,7 @@ function AppContent() {
     ReturnType<typeof setTimeout> | undefined
   >(undefined);
 
-  // --- Archive-status state (Phase 13a §2.7) ---
+  // --- Archive-status state (Phase 13a Â§2.7) ---
   // The titlebar chip renders only when this is non-null and indicates a
   // problem (`unavailable` or queued > 0). `'ok'` clears the chip.
   const [archiveStatus, setArchiveStatus] = useState<{
@@ -471,7 +491,7 @@ function AppContent() {
   // refreshSidebarTree so the (stable) callback always sees the current value.
   const [showEmptyFolders, setShowEmptyFolders] = useState(true);
   const showEmptyFoldersRef = useRef(true);
-  // Map of normalized file path → millisecond timestamp of last open in Pennivo.
+  // Map of normalized file path â†’ millisecond timestamp of last open in Pennivo.
   // Powers the "Recently opened" sort. Persisted per active workspace (Phase 3).
   const [fileOpenTimestamps, setFileOpenTimestamps] = useState<
     Record<string, number>
@@ -495,7 +515,7 @@ function AppContent() {
   const [tasksScope, setTasksScope] = useState<"all" | "file">("all");
   // Refresh Tasks automatically after a save completes while the panel is
   // open. Watching the `saveStatus` state transition is the cheapest
-  // reliable signal — it fires exactly once per save regardless of which of
+  // reliable signal â€” it fires exactly once per save regardless of which of
   // the many save code paths produced it, with no per-call-site wiring.
   const prevSaveStatusForTasksRef = useRef(saveStatus);
   useEffect(() => {
@@ -512,7 +532,7 @@ function AppContent() {
   // --- Active workspace (Phase 3 per-workspace prefs) ---
   // The id of the workspace whose prefs (sort key, sidebar width,
   // fileOpenTimestamps, lastOpenFile) the above state mirrors. Null on a
-  // no-workspace install — in that case we keep reading/writing the legacy
+  // no-workspace install â€” in that case we keep reading/writing the legacy
   // global settings keys so behavior is identical to before workspaces existed.
   //
   // Held in a ref (not React state) because nothing in Phase 3 renders off the
@@ -634,9 +654,9 @@ function AppContent() {
     [writeActiveWorkspacePrefs],
   );
 
-  // Sidebar context-menu handlers — wired directly to platform.
+  // Sidebar context-menu handlers â€” wired directly to platform.
   // Toast feedback is surfaced via the existing showToast helper (defined later
-  // in this component) — accessed via ref to avoid a forward dependency.
+  // in this component) â€” accessed via ref to avoid a forward dependency.
   const handleSidebarShowInExplorer = useCallback((absPath: string) => {
     platform.showItemInFolder(absPath).catch((err) => {
       console.error("[showItemInFolder] failed:", err);
@@ -683,7 +703,7 @@ function AppContent() {
   const [showWordCount, setShowWordCount] = useState(true);
   const [recordCompletionDates, setRecordCompletionDates] = useState(false);
 
-  // Track whether the sidebar visibility has been hydrated from storage —
+  // Track whether the sidebar visibility has been hydrated from storage â€”
   // gates the persistence effect to skip the initial render.
   const sidebarVisibilityHydratedRef = useRef(false);
 
@@ -866,7 +886,7 @@ function AppContent() {
   }, [recoveryHistoryLayout]);
 
   // Hydrate cap-banner dismissal state from persisted settings.
-  // platform is a stable singleton — same convention as every other settings
+  // platform is a stable singleton â€” same convention as every other settings
   // load in this file. Suppress the dep-array nag on the array line itself.
   useEffect(() => {
     platform.getSettings().then((saved) => {
@@ -950,7 +970,7 @@ function AppContent() {
         }
       }
     });
-    // Pull current state right after subscribing — the engine emits a
+    // Pull current state right after subscribing â€” the engine emits a
     // boot-time status before the renderer is wired up, so we'd otherwise
     // miss it until the next save. The probe re-emits the current state.
     platform.snapshot.probeArchiveStatus().catch(() => {});
@@ -1002,9 +1022,9 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeWorkspaceId, workspaceList]);
 
-  // Persist cap-banner dismissal — caller passes the overage at dismissal
-  // time so future warnings can decide whether to re-surface (overage grew →
-  // banner returns; same overage → stays hidden).
+  // Persist cap-banner dismissal â€” caller passes the overage at dismissal
+  // time so future warnings can decide whether to re-surface (overage grew â†’
+  // banner returns; same overage â†’ stays hidden).
   const persistCapBannerDismissal = useCallback(
     async (overageBytes: number) => {
       const dismissedAt = Date.now();
@@ -1130,11 +1150,57 @@ function AppContent() {
   }, [refreshSidebarTree, applyWorkspacePrefsToState]);
 
   // Forward-ref to the post-rename reload routine. Populated by an effect
-  // later in the component (after loadContent + showToast are declared) —
+  // later in the component (after loadContent + showToast are declared) â€”
   // lets handleSidebarRenameFile remain in this cluster of sidebar handlers
   // without TDZ errors against the later-declared deps.
   const reloadOpenFileRef = useRef<((newPath: string) => Promise<void>) | null>(
     null,
+  );
+  // Shows content in the open editor without marking it changed. Filled in
+  // once `loadContent` exists; used by Save As after it rewrote attachment links.
+  const showSavedContentRef = useRef<((content: string) => void) | null>(null);
+  // The last move of the open note (see handleSidebarMoveFile).
+  const lastMoveRemapRef = useRef<{
+    oldPath: string;
+    newPath: string;
+    at: number;
+  } | null>(null);
+
+  // The open note sits inside a folder that was moved or renamed. Follow it
+  // to its new place without reloading, so unsaved typing is kept, images
+  // still show, and the next save goes to where the note now is.
+  const followOpenNote = useCallback(
+    (oldPath: string, newPath: string) => {
+      setFilePath(newPath);
+      lastMoveRemapRef.current = { oldPath, newPath, at: Date.now() };
+      // The note's images folders moved with it. Keep the editor (and any
+      // unsaved typing) as it is and point its image URLs at the new
+      // folder, so images show and the next save writes ./<name>-md-images/
+      // links. The saved copy is remapped too, so the move alone neither
+      // marks the note changed nor clears a change.
+      markdownRef.current = remapImageUrlsForMove(
+        markdownRef.current,
+        oldPath,
+        newPath,
+      );
+      savedMarkdownRef.current = remapImageUrlsForMove(
+        savedMarkdownRef.current,
+        oldPath,
+        newPath,
+      );
+      if (!sourceModeRef.current) {
+        try {
+          getInstance()?.action((ctx) => {
+            remapEditorImagesForMove(ctx.get(editorViewCtx), oldPath, newPath);
+          });
+        } catch (err) {
+          console.error("[move] image remap failed:", err);
+        }
+      }
+    },
+    // setFilePath is an in-component helper that only touches refs + stable setters
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [getInstance],
   );
 
   const handleSidebarRenameFile = useCallback(
@@ -1150,13 +1216,17 @@ function AppContent() {
           // Main process may have normalized the on-disk content (consolidating
           // multiple *-md-images folders into the new convention name and
           // rewriting references). Re-read so the editor sees the canonical
-          // version. Any unsaved changes at the moment of rename are lost —
+          // version. Any unsaved changes at the moment of rename are lost â€”
           // this is the trade-off for keeping the file's asset state coherent.
           try {
             await reloadOpenFileRef.current?.(newPath);
           } catch (err) {
             console.error("[rename] reload after rename failed:", err);
           }
+        } else if (filePath) {
+          // A renamed folder that holds the open note.
+          const moved = pathAfterMove(filePath, oldPath, newPath);
+          if (moved) followOpenNote(filePath, moved);
         }
         refreshSidebarTree(sidebarFolder);
       }
@@ -1164,14 +1234,14 @@ function AppContent() {
     },
     // platform is the project-wide stable singleton (getPlatform() returns the same instance)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filePath, sidebarFolder, refreshSidebarTree],
+    [filePath, sidebarFolder, refreshSidebarTree, followOpenNote],
   );
 
   const handleSidebarDeleteFile = useCallback(
     async (path: string, includeAssets: boolean): Promise<boolean> => {
       const ok = await platform.deleteFile(path, includeAssets);
       if (ok) {
-        // If the deleted file is currently open, detach it from the path —
+        // If the deleted file is currently open, detach it from the path â€”
         // user's content stays in the editor as unsaved (so they can save-as elsewhere).
         if (
           filePath &&
@@ -1202,33 +1272,30 @@ function AppContent() {
     }> => {
       const result = await platform.moveFile(srcPath, destDir, overwrite);
       if (result.ok) {
-        // If the moved file is currently open, remap to the new path so saves
-        // continue to land in the right place (mirrors rename behavior).
-        if (
-          result.newPath &&
-          filePath &&
-          filePath.replace(/\\/g, "/").toLowerCase() ===
-            srcPath.replace(/\\/g, "/").toLowerCase()
-        ) {
-          setFilePath(result.newPath);
-        }
+        // If the moved file is the open note, or a moved folder holds it,
+        // follow it to the new path so saves keep landing in the right place.
+        const moved =
+          result.newPath && filePath
+            ? pathAfterMove(filePath, srcPath, result.newPath)
+            : null;
+        if (moved && filePath) followOpenNote(filePath, moved);
         refreshSidebarTree(sidebarFolder);
       }
       return result;
     },
     // platform is the project-wide stable singleton (getPlatform() returns the same instance)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [filePath, sidebarFolder, refreshSidebarTree],
+    [filePath, sidebarFolder, refreshSidebarTree, followOpenNote],
   );
 
   // Load persisted sidebar folder on mount.
   // If a folder is configured but the user has never explicitly toggled
-  // sidebar visibility (no `sidebarVisible` in settings), default to visible —
+  // sidebar visibility (no `sidebarVisible` in settings), default to visible â€”
   // otherwise the sort dropdown and right-click menu live on a hidden surface
   // and the user thinks the features are missing.
   useEffect(() => {
     // Phase 2: resolve the initial folder from the active workspace's root
-    // path. This is the exact same single-folder code path as before — only
+    // path. This is the exact same single-folder code path as before â€” only
     // the source of the folder string changed. When workspaces is empty (no
     // active workspace) we fall back to the legacy `getSidebarFolder()`, so a
     // failed/empty migration behaves identically to today (user picks a folder).
@@ -1363,7 +1430,7 @@ function AppContent() {
       setSaveStatus("unsaved");
       return false;
     }
-    // doSaveAs is intentionally not a dep — invoked through a stable wrapper; platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters
+    // doSaveAs is intentionally not a dep â€” invoked through a stable wrapper; platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -1389,18 +1456,49 @@ function AppContent() {
         defaultSavePath = `${suggestFilenameFromContent(content)}.md`;
       }
       // Relativize image paths before writing to disk
+      // (A note with no path yet has no folder to be relative to: local image
+      // URLs become file:/// URLs for the first write, then are made relative
+      // to the new note below.)
       const saveContent = currentPath
         ? relativizeImagePaths(content, currentPath)
-        : content;
-      const newPath = await platform.saveFileAs(saveContent, defaultSavePath);
-      if (newPath) {
+        : localImageUrlsToFileUrls(content);
+      const saved = await platform.saveFileAs(
+        saveContent,
+        defaultSavePath,
+        currentPath ?? undefined,
+      );
+      if (saved) {
+        const newPath = saved.filePath;
         setFilePath(newPath);
-        savedMarkdownRef.current = content;
+        let writtenContent = saveContent;
+        if (!currentPath && saveContent !== content) {
+          writtenContent = relativizeImagePaths(content, newPath);
+          if (writtenContent !== saveContent) {
+            await platform.saveFile(newPath, writtenContent);
+          }
+        }
+        if (saved.attachmentRewrite) {
+          writtenContent = rewriteSaveAsLinks(
+            writtenContent,
+            saved.attachmentRewrite,
+          );
+        }
+        // Show the note as it would look if freshly opened from disk: what was
+        // written, with image links resolved against the NEW path. With Copy
+        // the images load from the new folder and chips work; without it the
+        // links that no longer resolve show as missing, and later saves keep
+        // writing the same relative links. When nothing changes (same folder,
+        // no images) the editor is left alone so the caret stays put.
+        const savedContent = resolveImagePaths(writtenContent, newPath);
+        if (saved.attachmentRewrite || savedContent !== content) {
+          showSavedContentRef.current?.(savedContent);
+        }
+        savedMarkdownRef.current = savedContent;
         setIsDirty(false);
         setSaveStatus("saved");
         clearDraft();
         loadRecentFiles();
-        // Phase 3: the saved-as file is now the open document — record it as the
+        // Phase 3: the saved-as file is now the open document â€” record it as the
         // active workspace's last open file so a future switch back reopens it.
         if (activeWorkspaceIdRef.current) {
           writeActiveWorkspacePrefs({ lastOpenFile: newPath });
@@ -1425,7 +1523,7 @@ function AppContent() {
   // initializing. We always update markdownRef first so the deferred
   // effect below can drain it once the editor is ready, and we attempt
   // a direct apply if the editor is already ready by the time we get
-  // here. We do NOT check `loading` — the deps would freeze its value
+  // here. We do NOT check `loading` â€” the deps would freeze its value
   // in the closure and the late callers from the cold-start effect
   // would always see loading=true and silently skip.
   const loadContent = useCallback(
@@ -1442,7 +1540,7 @@ function AppContent() {
       }
       const editor = getInstance();
       if (!editor) {
-        // Milkdown still initializing — content stays in markdownRef and
+        // Milkdown still initializing â€” content stays in markdownRef and
         // the effect below drains it once the editor is ready.
         return;
       }
@@ -1465,7 +1563,7 @@ function AppContent() {
         );
       }
     },
-    // setSourceMode is a useCallback with [] deps — its identity is stable
+    // setSourceMode is a useCallback with [] deps â€” its identity is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [getInstance, showToast],
   );
@@ -1493,6 +1591,14 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loadContent, showToast]);
 
+  useEffect(() => {
+    showSavedContentRef.current = (content: string) => {
+      markdownRef.current = content;
+      loadContent(content);
+      setOutlineMarkdown(content);
+    };
+  }, [loadContent]);
+
   // Populate the external-change handler used by the subscription effect above.
   // Defined here (after loadContent) so it can run the smooth reload funnel.
   // Phase 12d-pre: live-reload the open document when it changes on disk.
@@ -1504,7 +1610,7 @@ function AppContent() {
         open.replace(/\\/g, "/").toLowerCase() ===
           payload.absolutePath.replace(/\\/g, "/").toLowerCase();
 
-      // Not the open document → informational toast only (legacy behavior).
+      // Not the open document â†’ informational toast only (legacy behavior).
       if (!isOpenFile) {
         setExternalChangeToast({
           absolutePath: payload.absolutePath,
@@ -1530,10 +1636,10 @@ function AppContent() {
         const display = resolveImagePaths(snap.content, payload.absolutePath);
 
         // Already in sync (detection fired on open and the editor already shows
-        // disk content) → nothing to do, no toast.
+        // disk content) â†’ nothing to do, no toast.
         if (display === savedMarkdownRef.current) return;
 
-        // Unsaved edits → never clobber. Offer Compare & merge; the external
+        // Unsaved edits â†’ never clobber. Offer Compare & merge; the external
         // snapshot is already captured so nothing is lost.
         if (isDirtyRef.current) {
           setExternalChangeToast({
@@ -1544,7 +1650,7 @@ function AppContent() {
           return;
         }
 
-        // Clean → smooth silent reload, preserving scroll position. A single
+        // Clean â†’ smooth silent reload, preserving scroll position. A single
         // funnel (shared with the rename routine's shape). Phase 12d can now
         // make this INCREMENTAL when the change is agent-written (streaming).
         // `snap.meta` carries author/agentName which drives the streaming
@@ -1591,7 +1697,7 @@ function AppContent() {
           userOverride: streamingOverrideRef.current.get(payload.absolutePath),
         });
 
-        // Transient ambient signal — no per-write toast, so this stays smooth
+        // Transient ambient signal â€” no per-write toast, so this stays smooth
         // under rapid (streaming-style) writes. Reverts to "saved" if the user
         // hasn't started editing in the meantime. Shared by both paths.
         const signalExternalReload = () => {
@@ -1744,7 +1850,9 @@ function AppContent() {
       result = await platform.openFile();
     } catch (err) {
       console.error("[doOpen] Failed to read file:", err);
-      showToast("Could not open this file — it may be corrupted or unreadable");
+      showToast(
+        "Could not open this file â€” it may be corrupted or unreadable",
+      );
       return;
     }
     if (!result) return;
@@ -1760,7 +1868,7 @@ function AppContent() {
     const displayContent = resolveImagePaths(result.content, result.filePath);
 
     if (size > FILE_SIZE_SOURCE_LOCKED) {
-      // 1.5 MB+ — locked to source mode
+      // 1.5 MB+ â€” locked to source mode
       if (!sourceModeRef.current) {
         setSourceMode(true);
         sourceModeRef.current = true;
@@ -1769,11 +1877,11 @@ function AppContent() {
       markdownRef.current = displayContent;
       setOutlineMarkdown(displayContent);
       showToast(
-        "Very large file — opened in source mode only to prevent crashes",
+        "Very large file â€” opened in source mode only to prevent crashes",
         true,
       );
     } else if (size > FILE_SIZE_SOURCE_DEFAULT) {
-      // 1 MB–1.5 MB — default to source mode
+      // 1 MBâ€“1.5 MB â€” default to source mode
       if (!sourceModeRef.current) {
         setSourceMode(true);
         sourceModeRef.current = true;
@@ -1781,10 +1889,10 @@ function AppContent() {
       setSourceContent(result.content); // Show raw disk content (relative paths)
       markdownRef.current = displayContent;
       setOutlineMarkdown(displayContent);
-      showToast("Large file — opened in source mode for performance", true);
+      showToast("Large file â€” opened in source mode for performance", true);
     } else if (size > FILE_SIZE_WARN) {
-      // 500 KB–1 MB — warn, let user choose
-      showToast("Large file — may be slow in WYSIWYG mode", true);
+      // 500 KBâ€“1 MB â€” warn, let user choose
+      showToast("Large file â€” may be slow in WYSIWYG mode", true);
       loadContent(displayContent);
     } else {
       loadContent(displayContent);
@@ -1796,7 +1904,7 @@ function AppContent() {
     if (result.healed) {
       showToast("Asset folders cleaned up for this file");
     }
-    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps — its identity is stable
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps â€” its identity is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doSave, loadRecentFiles, loadContent, showToast, recordFileOpen]);
 
@@ -1818,7 +1926,9 @@ function AppContent() {
         result = await platform.openFilePath(recentPath);
       } catch (err) {
         console.error("[openRecentFile] Failed to read file:", err);
-        showToast("Could not open this file — it may be missing or unreadable");
+        showToast(
+          "Could not open this file â€” it may be missing or unreadable",
+        );
         return;
       }
       if (!result) return;
@@ -1839,7 +1949,7 @@ function AppContent() {
         markdownRef.current = displayContent;
         setOutlineMarkdown(displayContent);
         showToast(
-          "Very large file — opened in source mode only to prevent crashes",
+          "Very large file â€” opened in source mode only to prevent crashes",
           true,
         );
       } else if (size > FILE_SIZE_SOURCE_DEFAULT) {
@@ -1850,9 +1960,9 @@ function AppContent() {
         setSourceContent(result.content);
         markdownRef.current = displayContent;
         setOutlineMarkdown(displayContent);
-        showToast("Large file — opened in source mode for performance", true);
+        showToast("Large file â€” opened in source mode for performance", true);
       } else if (size > FILE_SIZE_WARN) {
-        showToast("Large file — may be slow in WYSIWYG mode", true);
+        showToast("Large file â€” may be slow in WYSIWYG mode", true);
         loadContent(displayContent);
       } else {
         loadContent(displayContent);
@@ -1865,7 +1975,7 @@ function AppContent() {
         showToast("Asset folders cleaned up for this file");
       }
     },
-    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps — its identity is stable
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps â€” its identity is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [doSave, loadRecentFiles, loadContent, showToast, recordFileOpen],
   );
@@ -1901,7 +2011,9 @@ function AppContent() {
         result = await platform.openFilePath(clickedPath);
       } catch (err) {
         console.error("[handleSidebarFileClick] Failed to read file:", err);
-        showToast("Could not open this file — it may be missing or unreadable");
+        showToast(
+          "Could not open this file â€” it may be missing or unreadable",
+        );
         return;
       }
       if (!result) return;
@@ -1922,7 +2034,7 @@ function AppContent() {
         markdownRef.current = displayContent;
         setOutlineMarkdown(displayContent);
         showToast(
-          "Very large file — opened in source mode only to prevent crashes",
+          "Very large file â€” opened in source mode only to prevent crashes",
           true,
         );
       } else if (size > FILE_SIZE_SOURCE_DEFAULT) {
@@ -1933,9 +2045,9 @@ function AppContent() {
         setSourceContent(result.content);
         markdownRef.current = displayContent;
         setOutlineMarkdown(displayContent);
-        showToast("Large file — opened in source mode for performance", true);
+        showToast("Large file â€” opened in source mode for performance", true);
       } else if (size > FILE_SIZE_WARN) {
-        showToast("Large file — may be slow in WYSIWYG mode", true);
+        showToast("Large file â€” may be slow in WYSIWYG mode", true);
         loadContent(displayContent);
       } else {
         loadContent(displayContent);
@@ -1948,7 +2060,7 @@ function AppContent() {
         showToast("Asset folders cleaned up for this file");
       }
     },
-    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps — its identity is stable
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setIsDirty is a stable in-component helper that only touches refs + stable setters; setSourceMode is a useCallback with [] deps â€” its identity is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [doSave, loadRecentFiles, loadContent, showToast, recordFileOpen],
   );
@@ -2095,7 +2207,7 @@ function AppContent() {
     [loadWorkspacePrefs],
   );
 
-  // "+ Add workspace...": identical to the folder button — pick a folder, add
+  // "+ Add workspace...": identical to the folder button â€” pick a folder, add
   // it as a workspace (or re-activate an existing one), and switch to it. Also
   // covers adding the FIRST workspace from a no-workspace install. Delegates to
   // handleChooseFolder so there is a single add+activate code path.
@@ -2281,10 +2393,23 @@ function AppContent() {
     (markdown: string) => {
       // Source mode emits relative image paths; resolve them so markdownRef
       // always holds the same form (pennivo-file:// URLs) for dirty comparison.
-      const normalized =
+      let normalized =
         sourceModeRef.current && filePathRef.current
           ? resolveImagePaths(markdown, filePathRef.current)
           : markdown;
+      // The editor reports changes 200 ms late, from the document as it was
+      // when the change was made. One reported just after the open note was
+      // moved still carries the old folder's image URLs; map them like the
+      // move did, or the note would read as changed and save links back to
+      // the old folder.
+      const move = lastMoveRemapRef.current;
+      if (move && Date.now() - move.at < MOVE_REMAP_WINDOW_MS) {
+        normalized = remapImageUrlsForMove(
+          normalized,
+          move.oldPath,
+          move.newPath,
+        );
+      }
       markdownRef.current = normalized;
       const dirty = normalized !== savedMarkdownRef.current;
 
@@ -2521,7 +2646,7 @@ function AppContent() {
       );
   }, []);
 
-  // Handle gantt data updates → write back to ProseMirror code block
+  // Handle gantt data updates â†’ write back to ProseMirror code block
   const ganttEditorRef = useRef(ganttEditor);
   ganttEditorRef.current = ganttEditor;
 
@@ -2619,7 +2744,7 @@ function AppContent() {
       );
   }, []);
 
-  // Handle kanban data updates → write back to ProseMirror code block
+  // Handle kanban data updates â†’ write back to ProseMirror code block
   const kanbanEditorRef = useRef(kanbanEditor);
   kanbanEditorRef.current = kanbanEditor;
 
@@ -2690,7 +2815,7 @@ function AppContent() {
     }
   }, [loading, getInstance]);
 
-  // Escape exits zoom (Phase 18a) or focus mode — but not if a popover,
+  // Escape exits zoom (Phase 18a) or focus mode â€” but not if a popover,
   // menu, or find bar is open. Zoom-exit takes precedence over
   // focus-mode-exit: a single Esc only ever does ONE of the two, and zoom
   // wins when both happen to be active, consistent with the existing
@@ -2767,7 +2892,7 @@ function AppContent() {
       const editor = getInstance();
       if (!editor) return;
 
-      // Normalize URL — add https:// if no protocol
+      // Normalize URL â€” add https:// if no protocol
       let href = url;
       if (href && !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(href)) {
         href = "https://" + href;
@@ -2779,12 +2904,12 @@ function AppContent() {
         const { from, to, empty } = state.selection;
 
         if (empty) {
-          // No selection — insert [text](url) as a text node with link mark
+          // No selection â€” insert [text](url) as a text node with link mark
           const linkMark = state.schema.marks["link"].create({ href });
           const textNode = state.schema.text(text, [linkMark]);
           view.dispatch(state.tr.replaceSelectionWith(textNode, false));
         } else {
-          // Has selection — wrap it with the link mark
+          // Has selection â€” wrap it with the link mark
           const linkMark = state.schema.marks["link"].create({ href });
           view.dispatch(state.tr.addMark(from, to, linkMark));
         }
@@ -2910,6 +3035,107 @@ function AppContent() {
     [loading, getInstance],
   );
 
+  // --- Attach a file to the note ---
+  // The note must be saved first (the files live in a folder next to it). Each
+  // file is copied by the desktop side; here we only insert the links and
+  // tell the user about anything refused or renamed.
+  const [attachmentNotice, setAttachmentNotice] =
+    useState<AttachmentNotice | null>(null);
+  const [attachAnnouncement, setAttachAnnouncement] = useState("");
+  const dismissAttachmentNotice = useCallback(
+    () => setAttachmentNotice(null),
+    [],
+  );
+  const getNotePath = useCallback(() => filePathRef.current, []);
+
+  const ensureNotePath = useCallback(async (): Promise<string | null> => {
+    if (!filePathRef.current) {
+      const saved = await doSaveAs();
+      if (!saved) return null;
+    }
+    return filePathRef.current;
+  }, [doSaveAs]);
+
+  const finishAttach = useCallback(
+    (
+      entries: { result: AttachResult; fallbackName?: string }[],
+      pos?: number,
+    ) => {
+      const records = entries.flatMap((e) =>
+        e.result.ok ? [e.result.attachment] : [],
+      );
+      if (records.length > 0) {
+        const editor = getInstance();
+        editor?.action((ctx) => {
+          insertAttachmentLinks(ctx.get(editorViewCtx), records, pos);
+        });
+        setAttachAnnouncement(
+          records.length === 1
+            ? `${records[0].displayName} attached`
+            : `${records.length} files attached`,
+        );
+        setTimeout(() => setAttachAnnouncement(""), 1500);
+      }
+      const notices = entries
+        .map((e) => attachmentNoticeForResult(e.result, e.fallbackName))
+        .filter((n): n is AttachmentNotice => n !== null);
+      setAttachmentNotice(summarizeNotices(notices));
+    },
+    [getInstance],
+  );
+
+  const attachFromPicker = useCallback(async () => {
+    if (platform.platformName !== "electron") {
+      showToast("Attaching files is not available here yet.");
+      return;
+    }
+    if (loading || sourceModeRef.current) return;
+    const notePath = await ensureNotePath();
+    if (!notePath) return;
+    finishAttach([{ result: await platform.pickAttachment(notePath) }]);
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loading, ensureNotePath, finishAttach, showToast]);
+
+  const attachDroppedFiles = useCallback(
+    async (files: File[], pos: number | undefined) => {
+      if (platform.platformName !== "electron") {
+        showToast("Attaching files is not available here yet.");
+        return;
+      }
+      // Read the source paths now, while the dropped files are in hand.
+      const dropped = files.map((file) => ({
+        name: file.name,
+        sourcePath: platform.getPathForFile(file),
+      }));
+      const notePath = await ensureNotePath();
+      if (!notePath) return;
+      // One request for the whole drop: the desktop side asks the person once.
+      const withPath = dropped.filter(
+        (d): d is { name: string; sourcePath: string } => !!d.sourcePath,
+      );
+      const batch =
+        withPath.length > 0
+          ? await platform.attachFromPaths(
+              notePath,
+              withPath.map((d) => d.sourcePath),
+            )
+          : [];
+      let next = 0;
+      const entries: { result: AttachResult; fallbackName?: string }[] =
+        dropped.map(({ name, sourcePath }) => ({
+          result: sourcePath
+            ? (batch[next++] ?? { ok: false, reason: "canceled" })
+            : { ok: false, reason: "not-local" },
+          fallbackName: name,
+        }));
+      finishAttach(entries, pos);
+    },
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [ensureNotePath, finishAttach, showToast],
+  );
+
   // Image-aware paste: checks clipboard for images before falling back to text.
   // Used by both the Electron menu paste (Ctrl+V) and the hamburger menu paste.
   const doSmartPaste = useCallback(async () => {
@@ -2928,7 +3154,7 @@ function AppContent() {
         }
       }
     } catch {
-      // Clipboard API not available or no image — fall through to text paste
+      // Clipboard API not available or no image â€” fall through to text paste
     }
     platform.paste();
     // platform is the project-wide stable singleton (getPlatform() returns the same instance)
@@ -2987,6 +3213,18 @@ function AppContent() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openRecentFile]);
 
+  // --- The host refused a file path ---
+  // Plain message in the existing toast. The text is still in the editor and
+  // the dirty flag is untouched (a refused save rejects, so doSave keeps the
+  // note marked unsaved).
+  useEffect(() => {
+    return platform.onPathRefused((action) =>
+      showToast(pathRefusalMessage(action)),
+    );
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showToast]);
+
   // --- Auto-update available banner ---
   // Main process only fires this in production after a release has been
   // fully downloaded, so dev runs never see the banner.
@@ -3036,7 +3274,7 @@ function AppContent() {
       const files = e.dataTransfer?.files;
       if (!files || files.length === 0) return;
 
-      // Check for .md / .markdown / .txt files — open the first match
+      // Check for .md / .markdown / .txt files â€” open the first match
       for (let i = 0; i < files.length; i++) {
         const file = files[i];
         const ext = file.name.split(".").pop()?.toLowerCase() || "";
@@ -3093,7 +3331,7 @@ function AppContent() {
     // Bullet zoom (Phase 18a): mirror the plugin's zoom-root position into
     // React state for the breadcrumb bar. Capture the editor area's scroll
     // position the moment zoom activates (from fully unzoomed), and restore
-    // it the moment zoom fully exits — never on a partial zoom-out to an
+    // it the moment zoom fully exits â€” never on a partial zoom-out to an
     // ancestor, per the locked design.
     const zoomState = bulletZoomKey.getState(view.state);
     const zoomRootPos = zoomState?.zoomRootPos ?? null;
@@ -3155,13 +3393,13 @@ function AppContent() {
           const size = fileSizeRef.current;
           if (size > FILE_SIZE_SOURCE_LOCKED) {
             showToast(
-              "This file is too large for WYSIWYG mode — it would crash the editor",
+              "This file is too large for WYSIWYG mode â€” it would crash the editor",
             );
             return;
           }
           if (size > FILE_SIZE_SOURCE_DEFAULT) {
             showToast(
-              "Warning — WYSIWYG may be slow with this file size",
+              "Warning â€” WYSIWYG may be slow with this file size",
               true,
             );
           }
@@ -3174,7 +3412,7 @@ function AppContent() {
           // Capture scroll percentage from the outgoing editor
           let scrollFraction = 0;
           if (next) {
-            // WYSIWYG → source: get scroll from .app-editor-area
+            // WYSIWYG â†’ source: get scroll from .app-editor-area
             const area = document.querySelector(".app-editor-area");
             if (area) {
               const maxScroll = area.scrollHeight - area.clientHeight;
@@ -3186,7 +3424,7 @@ function AppContent() {
               : markdownRef.current;
             setSourceContent(sourceMarkdown);
           } else {
-            // Source → WYSIWYG: get scroll from CodeMirror scroller
+            // Source â†’ WYSIWYG: get scroll from CodeMirror scroller
             const cmScroller = cmViewRef.current?.scrollDOM;
             if (cmScroller) {
               const maxScroll =
@@ -3346,6 +3584,10 @@ function AppContent() {
         })();
         return;
       }
+      if (action === "attachFile") {
+        void attachFromPicker();
+        return;
+      }
       if (loading) return;
 
       const editor = getInstance();
@@ -3411,7 +3653,7 @@ function AppContent() {
             const r = btn.getBoundingClientRect();
             setTableSizePicker({ top: r.top, left: r.left, bottom: r.bottom });
           } else {
-            // Fallback (e.g. command palette) — insert 3×3 directly
+            // Fallback (e.g. command palette) â€” insert 3Ã—3 directly
             editor.action(
               callCommand(insertTableCommand.key, { row: 3, col: 3 }),
             );
@@ -3427,20 +3669,20 @@ function AppContent() {
               state.selection.$from.parent.type.name === "code_block";
 
             if (inCodeBlock) {
-              // Exit code block → paragraph
+              // Exit code block â†’ paragraph
               callCommand(turnIntoTextCommand.key)(ctx);
             } else if (state.selection.empty) {
-              // No selection → create code block
+              // No selection â†’ create code block
               callCommand(createCodeBlockCommand.key)(ctx);
             } else {
-              // Has selection → toggle inline code
+              // Has selection â†’ toggle inline code
               callCommand(toggleInlineCodeCommand.key)(ctx);
             }
           });
           break;
       }
     },
-    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setSourceMode is a useCallback with [] deps — its identity is stable
+    // platform is the project-wide stable singleton (getPlatform() returns the same instance); setSourceMode is a useCallback with [] deps â€” its identity is stable
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       loading,
@@ -3451,6 +3693,7 @@ function AppContent() {
       showToast,
       insertImage,
       doSaveAs,
+      attachFromPicker,
       openLinkPopover,
       setTableSizePicker,
     ],
@@ -3519,7 +3762,7 @@ function AppContent() {
     [getEditorView],
   );
 
-  // Switching to source mode exits zoom — source mode always shows the full
+  // Switching to source mode exits zoom â€” source mode always shows the full
   // file, and the zoom decorations are a WYSIWYG-only rendering concept.
   useEffect(() => {
     if (!sourceMode) return;
@@ -3527,7 +3770,7 @@ function AppContent() {
   }, [sourceMode, exitZoomFully]);
 
   // Opening a different file resets zoom (session-only, per-editor-instance
-  // — never persisted, never carried from one file to the next).
+  // â€” never persisted, never carried from one file to the next).
   useEffect(() => {
     exitZoomFully();
     bulletZoomActiveRef.current = false;
@@ -3660,7 +3903,7 @@ function AppContent() {
 
   const runPendingJump = useCallback(
     (target: GlobalSearchJumpTarget, attempt: number, token: number) => {
-      // A newer result click has started its own jump — abandon this loop so it
+      // A newer result click has started its own jump â€” abandon this loop so it
       // can't yank scroll/selection back to the older target.
       if (token !== jumpTokenRef.current) return;
       const MAX_ATTEMPTS = 30; // ~0.5s at 60fps; well past editor settle time
@@ -3674,7 +3917,7 @@ function AppContent() {
   );
 
   // Shared open+jump handler for both GlobalSearchPanel's onOpenResult and
-  // TasksPanel's onOpenTask — both hand it the same { line, fileOffset,
+  // TasksPanel's onOpenTask â€” both hand it the same { line, fileOffset,
   // query } shape, so one implementation serves both features (Phase 18c
   // reuses this exact function rather than duplicating it).
   const handleOpenJumpTarget = useCallback(
@@ -3736,7 +3979,7 @@ function AppContent() {
     }
   }, []);
 
-  // Global keyboard shortcuts — single listener instead of 4 separate ones
+  // Global keyboard shortcuts â€” single listener instead of 4 separate ones
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (!(e.ctrlKey || e.metaKey)) return;
@@ -3761,12 +4004,12 @@ function AppContent() {
           // then switch the rail into tasks mode. Mirrors the search
           // shortcut above exactly. No collision: verified against this
           // listener, ShortcutsSheet.tsx, TitlebarMenu.tsx, and the Electron
-          // menu accelerators in main.ts — Ctrl+Shift+T is unused by all.
+          // menu accelerators in main.ts â€” Ctrl+Shift+T is unused by all.
           e.preventDefault();
           setSidebarVisible(true);
           setRailMode("tasks");
         } else if (e.key === ">") {
-          // Ctrl+Shift+. — on a US layout, Shift turns "." into ">", so this
+          // Ctrl+Shift+. â€” on a US layout, Shift turns "." into ">", so this
           // (not "Shift-.") is the key that actually arrives here.
           e.preventDefault();
           bulletZoomOut();
@@ -3782,7 +4025,7 @@ function AppContent() {
           e.preventDefault();
           setSettingsOpen((v) => !v);
         } else if (e.key === ".") {
-          // Ctrl+. — zoom into the list item at the cursor. No-op if the
+          // Ctrl+. â€” zoom into the list item at the cursor. No-op if the
           // cursor isn't inside a list item (bulletZoomIn handles that).
           e.preventDefault();
           bulletZoomIn();
@@ -3863,6 +4106,12 @@ function AppContent() {
         keywords: "url href",
       },
       { id: "image", label: "Insert Image", category: "Format" },
+      {
+        id: "attachFile",
+        label: "Attach file",
+        category: "Format",
+        keywords: "attachment document pdf paperclip",
+      },
       {
         id: "mermaid",
         label: "Insert Mermaid Diagram",
@@ -4086,7 +4335,7 @@ function AppContent() {
         case "copy":
         case "paste":
         case "selectAll": {
-          // Refocus editor first — menu click steals focus
+          // Refocus editor first â€” menu click steals focus
           focusEditor();
           queueMicrotask(() => {
             if (action === "paste") {
@@ -4231,7 +4480,7 @@ function AppContent() {
     (id: string) => {
       setCommandPaletteOpen(false);
 
-      // Table from command palette → insert 3×3 directly (no size picker)
+      // Table from command palette â†’ insert 3Ã—3 directly (no size picker)
       if (id === "table") {
         if (!loading) {
           const editor = getInstance();
@@ -4243,7 +4492,7 @@ function AppContent() {
         return;
       }
 
-      // Bullet zoom (Phase 18a) — distinct from the OS display-zoom ids
+      // Bullet zoom (Phase 18a) â€” distinct from the OS display-zoom ids
       // ("zoomIn"/"zoomOut"/"resetZoom") handled via handleMenuAction below.
       if (id === "bulletZoomIn") {
         bulletZoomIn();
@@ -4266,6 +4515,7 @@ function AppContent() {
         "blockquote",
         "link",
         "image",
+        "attachFile",
         "mermaid",
         "gantt",
         "kanban",
@@ -4320,7 +4570,7 @@ function AppContent() {
       onOpenRecentFile={openRecentFile}
       archiveStatus={archiveStatus}
       onArchiveStatusClick={() => {
-        // Open Settings → Recovery → "Where snapshots are stored". Reuses
+        // Open Settings â†’ Recovery â†’ "Where snapshots are stored". Reuses
         // the slice 2 deep-link plumbing.
         setSettingsScrollSection("recovery");
         setHighlightRecoveryRetention(false);
@@ -4440,6 +4690,9 @@ function AppContent() {
           onMarkdownChange={handleMarkdownChange}
           onViewUpdate={handleViewUpdate}
           onImagePaste={handleImagePaste}
+          getNotePath={getNotePath}
+          onNotice={showToast}
+          onAttachFiles={attachDroppedFiles}
           recordCompletionDates={recordCompletionDates}
         />
       </div>
@@ -4473,8 +4726,8 @@ function AppContent() {
         <div className="drop-zone-overlay">
           <div className="drop-zone-content">
             <svg
-              width="32"
-              height="32"
+              width="18"
+              height="18"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -4487,7 +4740,10 @@ function AppContent() {
               <line x1="12" y1="18" x2="12" y2="12" />
               <polyline points="9 15 12 12 15 15" />
             </svg>
-            <span>Drop to open</span>
+            <span>
+              Drop a file onto the note to add it. A Markdown or text file opens
+              instead.
+            </span>
           </div>
         </div>
       )}
@@ -4519,9 +4775,9 @@ function AppContent() {
         mode={recoveryModalMode}
         title={
           recoveryModalMode === "history" && filePath
-            ? `History — ${extractFilename(filePath)}`
+            ? `History â€” ${extractFilename(filePath)}`
             : recoveryModalMode === "compare-merge" && filePath
-              ? `Compare & merge — ${extractFilename(filePath)}`
+              ? `Compare & merge â€” ${extractFilename(filePath)}`
               : undefined
         }
         onModeChange={(m) => setRecoveryModalMode(m)}
@@ -4532,7 +4788,7 @@ function AppContent() {
         onCloseRequest={
           recoveryModalMode === "compare-merge"
             ? () => {
-                // Compare-merge mode: route × / overlay-click through the
+                // Compare-merge mode: route Ã— / overlay-click through the
                 // body's discard-confirm guard when one is published. With
                 // no published guard (selection unset, etc.) fall through
                 // to a plain close.
@@ -4578,7 +4834,7 @@ function AppContent() {
               onManageManually={() => {
                 if (capWarning)
                   void persistCapBannerDismissal(capWarning.overageBytes);
-                showToast("We'll wait — delete snapshots from the timeline.");
+                showToast("We'll wait â€” delete snapshots from the timeline.");
               }}
               onDismiss={() => {
                 if (capWarning)
@@ -4668,13 +4924,22 @@ function AppContent() {
           onDismiss={() => setCapToastVisible(false)}
         />
       )}
+      {attachmentNotice && (
+        <AttachmentToast
+          notice={attachmentNotice}
+          onDismiss={dismissAttachmentNotice}
+        />
+      )}
+      <div className="sr-only" role="status" aria-live="polite">
+        {attachAnnouncement}
+      </div>
       {externalChangeToast && (
         <ExternalChangeToast
           absolutePath={externalChangeToast.absolutePath}
           variant={externalChangeToast.variant}
           onViewHistory={() => {
             // Open the recovery modal in History mode for the affected
-            // file. Note: we don't auto-switch the editor's open file —
+            // file. Note: we don't auto-switch the editor's open file â€”
             // the user might be looking at a different document right now.
             // The History view's `filePath` prop comes from the editor's
             // current path, so the user gets the timeline of whichever file

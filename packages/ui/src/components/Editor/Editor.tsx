@@ -13,6 +13,7 @@ import { tabFocusGuardPlugin } from "./tabFocusGuardPlugin";
 import { $prose } from "@milkdown/utils";
 import { Plugin, Selection } from "@milkdown/prose/state";
 import { InputRule, inputRules } from "@milkdown/prose/inputrules";
+import { dropCursor } from "@milkdown/prose/dropcursor";
 import type { EditorView } from "@milkdown/prose/view";
 import { countWords, countCharacters } from "../../utils/textStats";
 import {
@@ -37,6 +38,14 @@ import {
 import { DueDatePicker, type DueDatePickerAnchor } from "./DueDatePicker";
 import { tablePlugin } from "./tablePlugin";
 import { imageViewerPlugin } from "./imageViewerPlugin";
+import { attachmentChipPlugin, isAttachmentHref } from "./attachmentChipPlugin";
+import {
+  attachmentHoverText,
+  classifyLinkTarget,
+  localLinkHoverText,
+  localLinkNoticeText,
+} from "@pennivo/core";
+import { planDrop } from "../../utils/attachmentDrop";
 import { createFindReplacePlugin } from "../FindReplace/FindReplace.plugin";
 import { getPlatform } from "../../platform";
 import "./Editor.css";
@@ -48,6 +57,14 @@ interface EditorProps {
   onMarkdownChange?: (markdown: string) => void;
   onViewUpdate?: (view: EditorView) => void;
   onImagePaste?: (file: File) => Promise<string | null>;
+  /** Path of the open note (null when untitled). Read when a link is drawn
+   *  or clicked, so it is a getter and never causes a re-render. */
+  getNotePath?: () => string | null;
+  /** A short message for the user (shown as a toast by the app). */
+  onNotice?: (message: string) => void;
+  /** Files dropped on the editor that should be attached to the note. `pos`
+   *  is the document position of the drop. */
+  onAttachFiles?: (files: File[], pos: number | undefined) => void;
   /** Mobile has no breadcrumb bar, no Esc key, and no command palette to
    *  zoom back out — pass false there so a tap can't trap the user in a
    *  zoomed subtree. Default true (desktop behavior is unchanged). */
@@ -64,12 +81,21 @@ export function Editor({
   onMarkdownChange,
   onViewUpdate,
   onImagePaste,
+  getNotePath,
+  onNotice,
+  onAttachFiles,
   enableBulletZoom = true,
   recordCompletionDates = false,
 }: EditorProps) {
   // Ref so the paste plugin always sees the latest callback without re-creating the editor
   const onImagePasteRef = useRef(onImagePaste);
   onImagePasteRef.current = onImagePaste;
+  const getNotePathRef = useRef(getNotePath);
+  getNotePathRef.current = getNotePath;
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
+  const onAttachFilesRef = useRef(onAttachFiles);
+  onAttachFilesRef.current = onAttachFiles;
   // Same pattern: the checkbox plugin reads the latest setting at click time.
   const recordCompletionDatesRef = useRef(recordCompletionDates);
   recordCompletionDatesRef.current = recordCompletionDates;
@@ -542,9 +568,33 @@ export function Editor({
       };
     }
 
+    // Ctrl+Click on an attached file (the name, the icon or the size text).
+    // On desktop the main process decides whether to open it in the default
+    // app or to show its own "File not opened" window; the editor only asks.
+    // Anywhere else this does nothing, and the file is never sent to the
+    // browser.
+    const openAttachmentFile = (notePath: string, href: string) => {
+      if (getPlatform().platformName === "electron") {
+        void getPlatform().openAttachment(notePath, href);
+      }
+    };
+
     const linkClick = $prose(
       () =>
         new Plugin({
+          view: () => ({
+            update: (view, prev) => {
+              // A different note, or the linked text changed or was deleted
+              // under the pointer: the hover bar no longer describes what is
+              // there.
+              if (view.state.doc !== prev.doc) {
+                view.dom
+                  .closest(".editor-wrapper")
+                  ?.querySelector(".link-url-preview")
+                  ?.remove();
+              }
+            },
+          }),
           props: {
             handleClick: (view, pos, event) => {
               // Mobile: plain tap on a link opens the action sheet.
@@ -573,8 +623,38 @@ export function Editor({
               const $pos = doc.resolve(pos);
               const marks = $pos.marks();
               const linkMark = marks.find((m) => m.type.name === "link");
-              if (!linkMark) return false;
-              const href = linkMark.attrs["href"] as string;
+              const notePath = getNotePathRef.current?.() ?? null;
+              // At the very edge of a chip's text the position does not carry
+              // the link mark; the <a> under the pointer still names the file.
+              const anchorHref =
+                (event.target as Element | null)
+                  ?.closest?.("a")
+                  ?.getAttribute("href") ?? "";
+              if (!linkMark && !isAttachmentHref(anchorHref, notePath)) {
+                return false;
+              }
+              const href = linkMark
+                ? (linkMark.attrs["href"] as string)
+                : anchorHref;
+              // An attached file is never sent to the browser.
+              if (isAttachmentHref(href, notePath)) {
+                if (notePath) openAttachmentFile(notePath, href);
+                return true;
+              }
+              // A link to a file on this computer is shown in its folder,
+              // never opened. The desktop side refuses network locations.
+              if (
+                getPlatform().platformName === "electron" &&
+                classifyLinkTarget(href).kind !== "not-file"
+              ) {
+                void getPlatform()
+                  .revealLocalLink(notePath, href)
+                  .then((result) => {
+                    const notice = localLinkNoticeText(result);
+                    if (notice) onNoticeRef.current?.(notice);
+                  });
+                return true;
+              }
               if (href) {
                 getPlatform().openExternal(href);
               }
@@ -599,25 +679,52 @@ export function Editor({
                 const linkMark = $pos
                   .marks()
                   .find((m) => m.type.name === "link");
-                if (!linkMark) {
-                  existing?.remove();
-                  return false;
-                }
-
-                const href = linkMark.attrs["href"] as string;
+                // The chip's icon and tail (size text, folder button) are
+                // widgets inside the link's <a>, and the very edge of its text
+                // may not carry the link mark either, so read the <a> itself
+                // there. Only an attached file is taken from the <a>.
+                const anchorHref =
+                  (event.target as Element | null)
+                    ?.closest?.("a")
+                    ?.getAttribute("href") ?? "";
+                const href = linkMark
+                  ? (linkMark.attrs["href"] as string)
+                  : isAttachmentHref(
+                        anchorHref,
+                        getNotePathRef.current?.() ?? null,
+                      )
+                    ? anchorHref
+                    : "";
                 if (!href) {
                   existing?.remove();
                   return false;
                 }
 
+                // An attached file shows the real target (the label can be
+                // edited) with the keys that apply to its type.
+                const text = isAttachmentHref(
+                  href,
+                  getNotePathRef.current?.() ?? null,
+                )
+                  ? attachmentHoverText(href)
+                  : linkMark
+                    ? ((getPlatform().platformName === "electron"
+                        ? localLinkHoverText(href)
+                        : null) ?? `${href}  —  Ctrl+Click to open`)
+                    : null;
+                if (text === null) {
+                  existing?.remove();
+                  return false;
+                }
+
                 if (existing) {
-                  existing.textContent = `${href}  —  Ctrl+Click to open`;
+                  existing.textContent = text;
                   return false;
                 }
 
                 const preview = document.createElement("div");
                 preview.className = "link-url-preview";
-                preview.textContent = `${href}  —  Ctrl+Click to open`;
+                preview.textContent = text;
                 editorEl.appendChild(preview);
                 return false;
               },
@@ -649,18 +756,36 @@ export function Editor({
               if (view.dragging) return false;
 
               const file = getImageFile(event.dataTransfer);
-              if (!file) return false;
+              // Everything else that is not an image or a note to open is an
+              // attachment (the desktop side applies the allowlist).
+              const plan = planDrop(
+                Array.from(event.dataTransfer?.files ?? []),
+              );
+              const attach =
+                plan.leaveToOpen || !onAttachFilesRef.current
+                  ? []
+                  : plan.attach;
+              if (!file && attach.length === 0) return false;
               event.preventDefault();
               // Resolve drop position from mouse coordinates
               const dropCoords = view.posAtCoords({
                 left: event.clientX,
                 top: event.clientY,
               });
-              handleImageFile(file, view, dropCoords?.pos);
+              if (file) handleImageFile(file, view, dropCoords?.pos);
+              if (attach.length > 0) {
+                onAttachFilesRef.current?.(attach, dropCoords?.pos);
+              }
               return true;
             },
           },
         }),
+    );
+
+    // A line at the point where a dragged file or picture will land. The
+    // colour comes from the stylesheet.
+    const dropLine = $prose(() =>
+      dropCursor({ color: false, width: 2, class: "editor-drop-line" }),
     );
 
     const findReplacePlugin = $prose(() => createFindReplacePlugin());
@@ -715,6 +840,7 @@ export function Editor({
       .use(taskListClick)
       .use(linkClick)
       .use(imagePaste)
+      .use(dropLine)
       .use(codeBlockEscape)
       .use(tableEscape)
       .use(syntaxHighlightPlugin)
@@ -730,6 +856,17 @@ export function Editor({
       .use(tablePlugin)
       .use(findReplacePlugin)
       .use(imageViewerPlugin(() => !isMobileRuntime))
+      .use(
+        attachmentChipPlugin({
+          getNotePath: () => getNotePathRef.current?.() ?? null,
+          inspect: (notePath, href) =>
+            getPlatform().inspectAttachment(notePath, href),
+          reveal: (notePath, href) =>
+            getPlatform().revealAttachment(notePath, href),
+          open: openAttachmentFile,
+          isEnabled: () => getPlatform().platformName === "electron",
+        }),
+      )
       .config((ctx) => {
         ctx.get(listenerCtx).markdownUpdated((_ctx, markdown) => {
           onWordCountChange?.(countWords(markdown));

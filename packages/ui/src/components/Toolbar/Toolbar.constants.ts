@@ -15,6 +15,7 @@ export type ToolbarAction =
   | "table"
   | "link"
   | "image"
+  | "attachFile"
   | "mermaid"
   | "gantt"
   | "kanban"
@@ -43,6 +44,7 @@ export const ACTION_CATEGORY: Record<ConfigurableAction, string> = {
   blockquote: "list",
   link: "insert",
   image: "insert",
+  attachFile: "insert",
   code: "insert",
   table: "insert",
   kanban: "insert",
@@ -64,6 +66,7 @@ export const DEFAULT_TOOLBAR_CONFIG: ConfigurableAction[] = [
   "blockquote",
   "link",
   "image",
+  "attachFile",
   "code",
   "table",
 ];
@@ -81,6 +84,7 @@ export const ALL_CONFIGURABLE_ACTIONS: ConfigurableAction[] = [
   "blockquote",
   "link",
   "image",
+  "attachFile",
   "code",
   "table",
   "kanban",
@@ -111,6 +115,7 @@ export const TOOLTIP_DATA: Record<string, TooltipInfo> = {
   gantt: { label: "Gantt Chart" },
   link: { label: "Link", shortcut: "Ctrl+K", syntax: "[text](url)" },
   image: { label: "Image", syntax: "![alt](url)" },
+  attachFile: { label: "Attach file" },
   code: { label: "Code", syntax: "`inline` / ```block```" },
   typewriterMode: { label: "Typewriter Mode" },
   toggleTheme: { label: "Toggle Theme" },

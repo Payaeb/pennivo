@@ -109,4 +109,30 @@ describe("imageViewerPlugin", () => {
     expect(badge.hidden).toBe(true);
     expect(view.dom.innerHTML).toBe(htmlBefore);
   });
+
+  it("brings the badge back when the pointer moves on the same image after a resize hid it", async () => {
+    const view = await makeEditor(vi.fn());
+    const img = view.dom.querySelector("img") as HTMLImageElement;
+    markLoaded(img);
+    const rect = (top: number, bottom: number) =>
+      ({
+        top,
+        bottom,
+        left: 0,
+        right: 400,
+        width: 400,
+        height: bottom - top,
+      }) as DOMRect;
+    vi.spyOn(img, "getBoundingClientRect").mockReturnValue(rect(100, 300));
+    vi.spyOn(view.dom, "getBoundingClientRect").mockReturnValue(rect(0, 800));
+    img.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    const badge = document.querySelector(".pennivo-image-badge") as HTMLElement;
+    expect(badge.hidden).toBe(false);
+
+    window.dispatchEvent(new Event("resize"));
+    expect(badge.hidden).toBe(true);
+
+    img.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    expect(badge.hidden).toBe(false);
+  });
 });

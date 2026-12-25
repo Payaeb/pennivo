@@ -31,6 +31,32 @@ interface PennivoAPI {
   pickImage: (
     filePath: string,
   ) => Promise<{ relativePath: string; absolutePath: string } | null>;
+  // Attachments: main picks/validates/copies; the renderer never supplies a
+  // destination and never receives a source path.
+  pickAttachment: (
+    notePath: string,
+  ) => Promise<import("@pennivo/core").AttachResult>;
+  attachFromPath: (
+    notePath: string,
+    sourcePath: string,
+  ) => Promise<import("@pennivo/core").AttachResult>;
+  attachFromPaths: (
+    notePath: string,
+    sourcePaths: string[],
+  ) => Promise<import("@pennivo/core").AttachResult[]>;
+  inspectAttachment: (
+    notePath: string,
+    href: string,
+  ) => Promise<import("@pennivo/core").AttachmentInspection>;
+  revealAttachment: (notePath: string, href: string) => Promise<boolean>;
+  openAttachment: (
+    notePath: string,
+    href: string,
+  ) => Promise<"opened" | "blocked" | "missing" | "failed">;
+  revealLocalLink: (
+    notePath: string | null,
+    href: string,
+  ) => Promise<"shown" | "missing" | "network" | "refused">;
   openFile: () => Promise<{
     filePath: string;
     content: string;
@@ -38,7 +64,11 @@ interface PennivoAPI {
     healed?: boolean;
   } | null>;
   saveFile: (filePath: string, content: string) => Promise<boolean>;
-  saveFileAs: (content: string, defaultPath?: string) => Promise<string | null>;
+  saveFileAs: (
+    content: string,
+    defaultPath?: string,
+    currentPath?: string,
+  ) => Promise<import("@pennivo/core").SaveAsResult | null>;
   confirmDiscard: () => Promise<number>;
   setDirty: (dirty: boolean) => void;
   closeAfterSave: () => void;
@@ -100,9 +130,11 @@ interface PennivoAPI {
 
   // Sidebar file operations
   showItemInFolder: (filePath: string) => Promise<boolean>;
-  getAssetSummary: (
-    filePath: string,
-  ) => Promise<{ folders: string[]; assetCount: number }>;
+  getAssetSummary: (filePath: string) => Promise<{
+    folders: string[];
+    assetCount: number;
+    totalBytes?: number;
+  }>;
   deleteFile: (filePath: string, includeAssets?: boolean) => Promise<boolean>;
   deleteFilePermanently: (
     filePath: string,
@@ -147,6 +179,7 @@ interface PennivoAPI {
   // File-from-OS (double-click .md in Explorer / second-instance launch)
   getPendingFilePath: () => Promise<string | null>;
   onFileOpenFromOS: (cb: (filePath: string) => void) => () => void;
+  onPathRefused: (cb: (action: "save" | "use") => void) => () => void;
 
   // Auto-update
   onUpdateAvailable: (cb: (version: string) => void) => () => void;

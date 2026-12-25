@@ -1,4 +1,7 @@
 import type {
+  AttachResult,
+  AttachmentInspection,
+  SaveAsResult,
   SearchOptions,
   SearchResults,
   TaskItem,
@@ -192,6 +195,48 @@ export interface PennivoPlatform {
   pickImage: (
     filePath: string,
   ) => Promise<{ relativePath: string; absolutePath: string } | null>;
+  /**
+   * Attach a file to the note: main shows the picker, copies the file into
+   * `<note images folder>/files/` and returns display data (never the source
+   * path). Desktop only; web and Android do not support it yet.
+   */
+  pickAttachment: (notePath: string) => Promise<AttachResult>;
+  /** Same as pickAttachment for a dropped file; `sourcePath` is only read. */
+  attachFromPath: (
+    notePath: string,
+    sourcePath: string,
+  ) => Promise<AttachResult>;
+  /**
+   * Several dropped files at once: one confirm for the whole drop, one
+   * result per file in the same order.
+   */
+  attachFromPaths: (
+    notePath: string,
+    sourcePaths: string[],
+  ) => Promise<AttachResult[]>;
+  /** Status, size and type of a linked attachment. Opens nothing. */
+  inspectAttachment: (
+    notePath: string,
+    href: string,
+  ) => Promise<AttachmentInspection>;
+  /** Show the attachment in the file manager. */
+  revealAttachment: (notePath: string, href: string) => Promise<boolean>;
+  /**
+   * Open an attachment in the system's default app (Ctrl+Click). Desktop
+   * only; the main process decides and shows its own window when it declines.
+   */
+  openAttachment: (
+    notePath: string,
+    href: string,
+  ) => Promise<"opened" | "blocked" | "missing" | "failed">;
+  /**
+   * Show a linked local file in the file manager (Ctrl+Click on a link that
+   * is not an attachment). Desktop only. Never opens the file.
+   */
+  revealLocalLink: (
+    notePath: string | null,
+    href: string,
+  ) => Promise<"shown" | "missing" | "network" | "refused">;
   openFile: () => Promise<{
     filePath: string;
     content: string;
@@ -199,7 +244,15 @@ export interface PennivoPlatform {
     healed?: boolean;
   } | null>;
   saveFile: (filePath: string, content: string) => Promise<boolean>;
-  saveFileAs: (content: string, defaultPath?: string) => Promise<string | null>;
+  /**
+   * Save under a new name. `currentPath` is the note being saved from; the
+   * desktop side uses it to offer copying the note's attached files.
+   */
+  saveFileAs: (
+    content: string,
+    defaultPath?: string,
+    currentPath?: string,
+  ) => Promise<SaveAsResult | null>;
   confirmDiscard: () => Promise<number>;
   setDirty: (dirty: boolean) => void;
   closeAfterSave: () => void;
@@ -320,6 +373,8 @@ export interface PennivoPlatform {
   // File-from-OS (double-click .md in Explorer / second-instance launch)
   getPendingFilePath: () => Promise<string | null>;
   onFileOpenFromOS: (cb: (filePath: string) => void) => () => void;
+  /** The host refused a file path; `action` picks the message wording. */
+  onPathRefused: (cb: (action: "save" | "use") => void) => () => void;
 
   // Auto-update
   onUpdateAvailable: (cb: (version: string) => void) => () => void;
@@ -356,9 +411,12 @@ export interface PennivoPlatform {
   // dialog to ask "Also delete N asset file(s)?". Lists owned `*-md-images/`
   // folders (content-referenced + convention-named) and total file count
   // across them. Electron-only (web/mobile return zeros).
-  getAssetSummary: (
-    filePath: string,
-  ) => Promise<{ folders: string[]; assetCount: number }>;
+  getAssetSummary: (filePath: string) => Promise<{
+    folders: string[];
+    assetCount: number;
+    /** Total bytes in those folders (desktop only). */
+    totalBytes?: number;
+  }>;
   renameFile: (oldPath: string, newName: string) => Promise<string | null>;
 
   // New File / New Folder from the sidebar (Phase 11f). `name` is the bare

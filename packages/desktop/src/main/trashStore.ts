@@ -29,6 +29,7 @@ import {
   type TrashEntry,
   computeExpiresAtMs,
   findExpired,
+  isValidTrashId,
   pickRestorePath,
   trashEntryDirName,
 } from "@pennivo/core";
@@ -43,8 +44,21 @@ function trashRoot(): string {
   return path.join(userDataPath(), "trash");
 }
 
-function trashEntryDir(trashId: string): string {
-  return path.join(trashRoot(), trashId);
+/**
+ * The directory of one trash entry. The id comes from the renderer, so it must
+ * be exactly the shape `trashEntryDirName` produces, and the result must be a
+ * direct child of the trash root. Anything else throws before any file call.
+ */
+export function trashEntryDir(trashId: string): string {
+  if (!isValidTrashId(trashId)) {
+    throw new Error("[trashStore] invalid trash id");
+  }
+  const root = path.resolve(trashRoot());
+  const dir = path.resolve(root, trashId);
+  if (path.dirname(dir) !== root || path.basename(dir) !== trashId) {
+    throw new Error("[trashStore] invalid trash id");
+  }
+  return dir;
 }
 
 function trashContentPath(trashId: string): string {

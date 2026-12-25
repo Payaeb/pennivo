@@ -8,9 +8,56 @@
 // URL is captured as group 2 so callers can rewrite or read only that part.
 export const REF_DEF_RE = /^([ \t]*\[[^\]]+\]:\s*)(\S+)(\s.*)?$/gm;
 
+// Destination of an inline link or image, up to (not including) the closing
+// `)` or a `"title"`. Per CommonMark it may hold backslash escapes (`\(`,
+// `\)`, any ASCII punctuation: Milkdown writes `uat%20\(copy\)-md-images`)
+// and balanced unescaped parentheses (`photo%20(1).png`). Alternatives are
+// tried in that order, and any other character (a lone `(`, a stray
+// backslash) still matches as before (`[^)"]`), so a destination that matched
+// earlier still matches. Contains no capture group, so it can sit inside other patterns.
+export const MD_DEST_PATTERN = String.raw`(?:\\[\s\S]|\([^()"]*\)|[^)"])+?`;
+
 // Inline image / link URL. Same shape as assetNormalizer's regex (kept in
 // sync) so inline `[t](url)` and image `![t](url)` are matched uniformly.
-export const INLINE_URL_RE = /(!?\[[^\]]*]\()([^)"]+?)((?:\s+"[^"]*")?\))/g;
+export const INLINE_URL_RE = new RegExp(
+  String.raw`(!?\[[^\]]*]\()(${MD_DEST_PATTERN})((?:\s+"[^"]*")?\))`,
+  "g",
+);
+
+/**
+ * A fresh global regex with the same groups as `INLINE_URL_RE`:
+ * 1 = `![text](`, 2 = destination, 3 = optional title and `)`. With
+ * `imagesOnly` only `![text](...)` matches. A new object per call, so callers
+ * never share `lastIndex`.
+ */
+export function inlineUrlRegex(imagesOnly = false): RegExp {
+  return new RegExp(
+    imagesOnly
+      ? INLINE_URL_RE.source.replace("(!?\\[", "(!\\[")
+      : INLINE_URL_RE.source,
+    "g",
+  );
+}
+
+/**
+ * Undo CommonMark backslash escapes in a link destination: a backslash before
+ * ASCII punctuation is dropped (`\(` becomes `(`). Any other backslash stays.
+ * Run this on a destination read from markdown before using it as a path or
+ * comparing it with a file or folder name.
+ */
+export function unescapeMdDest(dest: string): string {
+  return dest.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+}
+
+/**
+ * Escape `(` and `)` as `\(` and `\)`, the way Milkdown writes them, so the
+ * text parses as one destination. An already escaped pair is left alone, so
+ * running it twice changes nothing. Spaces are NOT touched (callers keep their
+ * `%20` handling).
+ */
+export function escapeMdDestParens(dest: string): string {
+  return dest.replace(/\\[\s\S]|[()]/g, (m) => (m.length === 2 ? m : `\\${m}`));
+}
 
 // --- pure POSIX path helpers ------------------------------------------------
 

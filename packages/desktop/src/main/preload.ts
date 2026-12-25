@@ -1,4 +1,9 @@
 import { contextBridge, ipcRenderer, webUtils } from "electron";
+import type {
+  AttachResult,
+  AttachmentInspection,
+  SaveAsResult,
+} from "@pennivo/core";
 
 interface FileTreeEntry {
   name: string;
@@ -38,6 +43,36 @@ contextBridge.exposeInMainWorld("pennivo", {
       relativePath: string;
       absolutePath: string;
     } | null>,
+  pickAttachment: (notePath: string) =>
+    ipcRenderer.invoke("attachment:pick", notePath) as Promise<AttachResult>,
+  attachFromPath: (notePath: string, sourcePath: string) =>
+    ipcRenderer.invoke(
+      "attachment:attach-path",
+      notePath,
+      sourcePath,
+    ) as Promise<AttachResult>,
+  attachFromPaths: (notePath: string, sourcePaths: string[]) =>
+    ipcRenderer.invoke(
+      "attachment:attach-paths",
+      notePath,
+      sourcePaths,
+    ) as Promise<AttachResult[]>,
+  inspectAttachment: (notePath: string, href: string) =>
+    ipcRenderer.invoke(
+      "attachment:inspect",
+      notePath,
+      href,
+    ) as Promise<AttachmentInspection>,
+  revealAttachment: (notePath: string, href: string) =>
+    ipcRenderer.invoke("attachment:reveal", notePath, href) as Promise<boolean>,
+  openAttachment: (notePath: string, href: string) =>
+    ipcRenderer.invoke("attachment:open", notePath, href) as Promise<
+      "opened" | "blocked" | "missing" | "failed"
+    >,
+  revealLocalLink: (notePath: string | null, href: string) =>
+    ipcRenderer.invoke("link:reveal-local", notePath, href) as Promise<
+      "shown" | "missing" | "network" | "refused"
+    >,
   openFile: () =>
     ipcRenderer.invoke("file:open") as Promise<{
       filePath: string;
@@ -47,10 +82,12 @@ contextBridge.exposeInMainWorld("pennivo", {
     } | null>,
   saveFile: (filePath: string, content: string) =>
     ipcRenderer.invoke("file:save", { filePath, content }) as Promise<boolean>,
-  saveFileAs: (content: string, defaultPath?: string) =>
-    ipcRenderer.invoke("file:save-as", { content, defaultPath }) as Promise<
-      string | null
-    >,
+  saveFileAs: (content: string, defaultPath?: string, currentPath?: string) =>
+    ipcRenderer.invoke("file:save-as", {
+      content,
+      defaultPath,
+      currentPath,
+    }) as Promise<SaveAsResult | null>,
   confirmDiscard: () =>
     ipcRenderer.invoke("file:confirm-discard") as Promise<number>,
   setDirty: (dirty: boolean) => ipcRenderer.send("file:set-dirty", dirty),
@@ -143,6 +180,7 @@ contextBridge.exposeInMainWorld("pennivo", {
     ipcRenderer.invoke("sidebar:get-asset-summary", filePath) as Promise<{
       folders: string[];
       assetCount: number;
+      totalBytes?: number;
     }>,
   deleteFile: (filePath: string, includeAssets: boolean = false) =>
     ipcRenderer.invoke(
@@ -220,6 +258,19 @@ contextBridge.exposeInMainWorld("pennivo", {
     ipcRenderer.on("file:open-from-os", handler);
     return () => {
       ipcRenderer.removeListener("file:open-from-os", handler);
+    };
+  },
+
+  // The main process refused a file path (see pathGuard.ts). `action` says
+  // whether it was a save or anything else, so the UI picks the wording.
+  onPathRefused: (cb: (action: "save" | "use") => void) => {
+    const handler = (
+      _e: Electron.IpcRendererEvent,
+      payload: { action?: unknown },
+    ) => cb(payload?.action === "save" ? "save" : "use");
+    ipcRenderer.on("path:refused", handler);
+    return () => {
+      ipcRenderer.removeListener("path:refused", handler);
     };
   },
 

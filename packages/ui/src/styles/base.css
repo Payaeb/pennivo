@@ -132,35 +132,40 @@ button {
   border-color: var(--accent);
 }
 
-/* Drop zone overlay */
+/* Drop hint: a small bar at the bottom while a file is dragged over the
+   window. It never covers or dims the note, so the insertion line in the
+   editor stays visible. */
 .drop-zone-overlay {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  bottom: 44px;
   z-index: 9999;
   display: flex;
-  align-items: center;
   justify-content: center;
-  background: rgba(0, 0, 0, 0.35);
-  backdrop-filter: blur(4px);
+  padding: 0 16px;
   animation: drop-zone-in 0.15s ease;
   pointer-events: none;
 }
 
 .drop-zone-content {
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: 12px;
-  padding: 36px 52px;
-  border-radius: 12px;
-  border: 2px dashed var(--accent);
-  background: var(--bg);
-  color: var(--accent);
+  gap: 10px;
+  padding: 9px 16px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--bg-overlay);
+  color: var(--text-primary);
   font-family: var(--font-ui);
-  font-size: 15px;
+  font-size: var(--text-sm);
   font-weight: 500;
-  letter-spacing: 0.01em;
-  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.14);
+}
+
+.drop-zone-content svg {
+  flex: none;
+  color: var(--accent);
 }
 
 @keyframes drop-zone-in {

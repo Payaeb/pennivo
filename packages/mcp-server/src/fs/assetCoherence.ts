@@ -12,6 +12,7 @@ import {
   extractReferencedFolders,
   decodeImageUrlSpaces,
   encodeImageUrlSpaces,
+  withoutOtherNotesFolders,
 } from "@pennivo/core";
 
 /** Canonical asset-folder name for a file, e.g. `notes.md` -> `notes-md-images`. */
@@ -81,7 +82,22 @@ export async function normalizeAssetsForFile(
     return { healed: false };
   }
 
-  const onDisk = await listAssetFolders(dir);
+  // A folder whose note is still next to it belongs to that note; only a
+  // folder with no note left (renamed away) may be promoted or merged.
+  let siblingFiles: string[] = [];
+  try {
+    siblingFiles = (await fs.readdir(dir, { withFileTypes: true }))
+      .filter((e) => !e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    // listing failed: the folder list below is empty too
+  }
+  const onDisk = withoutOtherNotesFolders(
+    await listAssetFolders(dir),
+    siblingFiles,
+    path.basename(filePath),
+    desiredFolder,
+  );
 
   // The planner works in literal-space folder names (how on-disk names look);
   // saved markdown uses %20 for portability. Decode before planning, re-encode

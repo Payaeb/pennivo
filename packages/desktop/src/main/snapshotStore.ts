@@ -31,6 +31,7 @@ import {
   type StorageDestination,
   dedupeArchiveQueue,
   detectExternalChange,
+  isValidSnapshotId,
   matchMcpWrite,
   normalizeAbsolutePath,
   parseAuditLines,
@@ -232,6 +233,9 @@ export async function readSnapshot(
   absolutePath: string,
   snapshotId: string,
 ): Promise<{ content: string; meta: SnapshotMetaFile } | null> {
+  // The id comes from the renderer and is used to build a file name. Anything
+  // but the exact timestamp shape the writer produces is refused up front.
+  if (!isValidSnapshotId(snapshotId)) return null;
   const candidates: Array<{ root: string }> = [{ root: localStoreRoot() }];
   if (cachedSettings?.archiveFolder)
     candidates.push({ root: cachedSettings.archiveFolder });
@@ -240,6 +244,9 @@ export async function readSnapshot(
     const dir = dirForFileInStore(c.root, absolutePath);
     const mdPath = path.join(dir, `${snapshotId}.md`);
     const metaPath = path.join(dir, `${snapshotId}.json`);
+    if (path.dirname(mdPath) !== dir || path.dirname(metaPath) !== dir) {
+      return null;
+    }
     try {
       const content = await fs.readFile(mdPath, "utf-8");
       const meta = await readSnapshotMeta(metaPath);

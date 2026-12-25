@@ -21,6 +21,30 @@ export function createMockPennivoAPI() {
       absolutePath: "/img.png",
     })),
     pickImage: vi.fn(async () => null),
+    pickAttachment: vi.fn(async () => ({
+      ok: false as const,
+      reason: "canceled" as const,
+    })),
+    attachFromPath: vi.fn(async () => ({
+      ok: false as const,
+      reason: "canceled" as const,
+    })),
+    attachFromPaths: vi.fn(async (_notePath: string, paths: string[]) =>
+      paths.map(() => ({
+        ok: false as const,
+        reason: "canceled" as const,
+      })),
+    ),
+    inspectAttachment: vi.fn(async () => ({
+      status: "missing" as const,
+      leaf: "",
+      size: null,
+      kind: "File",
+      allowed: false,
+    })),
+    revealAttachment: vi.fn(async () => false),
+    openAttachment: vi.fn(async () => "blocked" as const),
+    revealLocalLink: vi.fn(async () => "refused" as const),
     openFile: vi.fn(async () => null),
     saveFile: vi.fn(async () => true),
     saveFileAs: vi.fn(async () => null),
@@ -124,6 +148,7 @@ export function createMockPennivoAPI() {
     // File-from-OS
     getPendingFilePath: vi.fn(async () => null),
     onFileOpenFromOS: vi.fn(() => () => {}),
+    onPathRefused: vi.fn(() => () => {}),
 
     // Auto-update
     onUpdateAvailable: vi.fn(() => () => {}),
