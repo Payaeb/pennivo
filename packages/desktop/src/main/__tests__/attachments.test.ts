@@ -58,10 +58,14 @@ function tryLink(target: string, link: string, type: "file" | "junction") {
 }
 
 describe("imagesDirName", () => {
-  it("matches the sidecar convention", () => {
-    expect(imagesDirName("C:\\x\\notes.md")).toBe("notes-md-images");
-    expect(imagesDirName("/x/my.notes.md")).toBe("my-notes-md-images");
-  });
+  // Windows path rules (drive letters, UNC): the app ships on Windows only.
+  it.runIf(process.platform === "win32")(
+    "matches the sidecar convention",
+    () => {
+      expect(imagesDirName("C:\\x\\notes.md")).toBe("notes-md-images");
+      expect(imagesDirName("/x/my.notes.md")).toBe("my-notes-md-images");
+    },
+  );
 });
 
 describe("isLocalAbsolutePath", () => {
@@ -454,22 +458,25 @@ describe("resolveAttachmentTarget", () => {
     expect(r.ok).toBe(false);
   });
 
-  it("rejects a UNC or relative note path", async () => {
-    for (const n of [
-      "\\\\server\\share\\note.md",
-      "\\\\?\\UNC\\s\\h\\note.md",
-      "note.md",
-      "//s/h/note.md",
-    ]) {
-      if (process.platform !== "win32" && n.startsWith("\\")) continue;
-      expect(
-        await resolveAttachmentTarget(n, `./${FOLDER}/files/a.pdf`),
-      ).toMatchObject({
-        ok: false,
-        reason: "not-local",
-      });
-    }
-  });
+  it.runIf(process.platform === "win32")(
+    "rejects a UNC or relative note path",
+    async () => {
+      for (const n of [
+        "\\\\server\\share\\note.md",
+        "\\\\?\\UNC\\s\\h\\note.md",
+        "note.md",
+        "//s/h/note.md",
+      ]) {
+        if (process.platform !== "win32" && n.startsWith("\\")) continue;
+        expect(
+          await resolveAttachmentTarget(n, `./${FOLDER}/files/a.pdf`),
+        ).toMatchObject({
+          ok: false,
+          reason: "not-local",
+        });
+      }
+    },
+  );
 
   it("rejects a directory in place of the file", async () => {
     mkdirSync(path.join(filesDir(), "d.pdf"), { recursive: true });

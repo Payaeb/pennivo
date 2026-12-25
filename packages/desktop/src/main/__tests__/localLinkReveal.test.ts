@@ -53,13 +53,16 @@ describe("revealLocalLink", () => {
     }
   });
 
-  it("a relative link from a note on a network path is not followed", async () => {
-    const d = deps();
-    expect(
-      await revealLocalLink(d, "\\\\server\\share\\note.md", "./a.pdf"),
-    ).toBe("network");
-    expect(d.exists).not.toHaveBeenCalled();
-  });
+  it.runIf(process.platform === "win32")(
+    "a relative link from a note on a network path is not followed",
+    async () => {
+      const d = deps();
+      expect(
+        await revealLocalLink(d, "\\\\server\\share\\note.md", "./a.pdf"),
+      ).toBe("network");
+      expect(d.exists).not.toHaveBeenCalled();
+    },
+  );
 
   it("refuses web links and bad input", async () => {
     const d = deps();

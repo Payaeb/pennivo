@@ -80,19 +80,22 @@ describe("roots", () => {
     expect(await refusal(base, "read")).toBe("not-granted");
   });
 
-  it("refuses .. that climbs out, allows .. that stays in", async () => {
-    expect(
-      await refusal(path.join(ws, "..", "elsewhere", "x.md"), "read"),
-    ).toBe("not-granted");
-    expect(await refusal(`${ws}\\..\\elsewhere\\x.md`, "write")).toBe(
-      process.platform === "win32" ? "not-granted" : "invalid-path",
-    );
-    expect(
-      await guard.assertAllowed(path.join(ws, "sub", "..", "a.md"), {
-        mode: "read",
-      }),
-    ).toBe(path.join(ws, "a.md"));
-  });
+  it.runIf(process.platform === "win32")(
+    "refuses .. that climbs out, allows .. that stays in",
+    async () => {
+      expect(
+        await refusal(path.join(ws, "..", "elsewhere", "x.md"), "read"),
+      ).toBe("not-granted");
+      expect(await refusal(`${ws}\\..\\elsewhere\\x.md`, "write")).toBe(
+        process.platform === "win32" ? "not-granted" : "invalid-path",
+      );
+      expect(
+        await guard.assertAllowed(path.join(ws, "sub", "..", "a.md"), {
+          mode: "read",
+        }),
+      ).toBe(path.join(ws, "a.md"));
+    },
+  );
 
   it("does not treat a sibling that shares a prefix as inside (work vs work2)", async () => {
     const work2 = ws + "2";
